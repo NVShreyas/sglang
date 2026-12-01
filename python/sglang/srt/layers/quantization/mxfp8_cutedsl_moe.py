@@ -27,6 +27,7 @@ import torch
 from torch.nn import Module, Parameter
 
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 
 if TYPE_CHECKING:
@@ -82,6 +83,12 @@ class Mxfp8CuteDslMoEMethod(Fp8MoEMethod):
             raise NotImplementedError(
                 "MXFP8 experts on --moe-runner-backend flashinfer_cutedsl support "
                 f"non-gated activations only, got {moe_runner_config.activation!r}."
+            )
+        if not get_moe_a2a_backend().is_none():
+            # The DeepEP and NVLink dispatch paths quantize to NVFP4.
+            raise NotImplementedError(
+                "MXFP8 experts on --moe-runner-backend flashinfer_cutedsl need "
+                "--moe-a2a-backend none."
             )
         # Registers the ("none", "flashinfer_cutedsl") fused function.
         import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401

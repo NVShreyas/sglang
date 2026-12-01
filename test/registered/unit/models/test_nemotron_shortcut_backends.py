@@ -1,6 +1,7 @@
 """Nemotron Shortcut's serving setup on CPU: expert runner selection and
-routing, MXFP8 CuTe-DSL expert gates and SDSA backend gates."""
+routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, and launch defaults."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +13,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.arg_groups import nemotron_shortcut_hook  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
     TRTLLMHAAttnBackend,
@@ -20,7 +23,7 @@ from sglang.srt.layers.moe import MoeRunnerConfig  # noqa: E402
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (  # noqa: E402
     _cutedsl_wrapper_activation_type,
 )
-from sglang.srt.layers.moe.utils import MoeRunnerBackend  # noqa: E402
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa: E402
 from sglang.srt.layers.quantization.mxfp8_cutedsl_moe import (  # noqa: E402
     Mxfp8CuteDslMoEMethod,
 )
@@ -82,6 +85,20 @@ class TestMxfp8CuteDsl(CustomTestCase):
         method = Mxfp8CuteDslMoEMethod.__new__(Mxfp8CuteDslMoEMethod)
         config = MoeRunnerConfig(activation="silu", is_gated=True)
         with self.assertRaises(NotImplementedError):
+            method.create_moe_runner(SimpleNamespace(), config)
+
+    def test_a2a_dispatch_is_rejected(self):
+        # The DeepEP and NVLink dispatch paths quantize activations to NVFP4
+        # and would run them against the E4M3 weights.
+        method = Mxfp8CuteDslMoEMethod.__new__(Mxfp8CuteDslMoEMethod)
+        config = MoeRunnerConfig(activation="relu2", is_gated=False)
+        with (
+            patch(
+                "sglang.srt.layers.quantization.mxfp8_cutedsl_moe.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.DEEPEP,
+            ),
+            self.assertRaises(NotImplementedError),
+        ):
             method.create_moe_runner(SimpleNamespace(), config)
 
 
@@ -185,6 +202,46 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):
             self._init(_runner(num_kv_heads=2))
+
+
+_PER_TOKEN = envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name
+
+
+class TestPerTokenActivationDefault(CustomTestCase):
+    """The NVFP4 checkpoints calibrated down_proj's input scale before the router
+    weight, which FlashInfer applies after GEMM2: their CuTe-DSL experts need
+    per-token activation scales."""
+
+    def _apply(self, *, backend="flashinfer_cutedsl", quant="modelopt_mixed", env=None):
+        model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="nemotron4_text"),
+            quantization=quant,
+        )
+        environ = {} if env is None else {_PER_TOKEN: env}
+        with (
+            patch.dict(os.environ, environ, clear=False),
+            patch.object(
+                nemotron_shortcut_hook,
+                "resolving_view",
+                return_value=SimpleNamespace(moe_runner_backend=backend),
+            ),
+            patch.object(
+                nemotron_shortcut_hook, "model_config_of", return_value=model_config
+            ),
+        ):
+            if env is None:
+                os.environ.pop(_PER_TOKEN, None)
+            nemotron_shortcut_hook.apply_nemotron_shortcut_env_defaults(None)
+            return os.environ.get(_PER_TOKEN)
+
+    def test_nvfp4_experts_on_cutedsl_default_to_per_token(self):
+        self.assertEqual(self._apply(), "True")
+        self.assertEqual(self._apply(quant="modelopt_fp4"), "True")
+
+    def test_other_setups_and_explicit_values_are_left_alone(self):
+        self.assertIsNone(self._apply(quant="mxfp8"))
+        self.assertIsNone(self._apply(backend="marlin"))
+        self.assertEqual(self._apply(env="0"), "0")
 
 
 if __name__ == "__main__":
