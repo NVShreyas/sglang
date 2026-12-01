@@ -27,8 +27,9 @@ before the mixer runs.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Literal, Optional
 
+import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.linear_attn_model_registry import (
@@ -49,16 +50,21 @@ GDP_LAYER_TYPES = ("linear_attention", "shortcut_moe_gdp")
 ATTENTION_LAYER_TYPES = ("full_attention", "shortcut_moe_attn")
 MOE_LAYER_TYPES = ("shortcut_moe_gdp", "shortcut_moe_attn")
 
-# Model-variant switches that older exports omit, at the behavior they had.
-_VARIANT_DEFAULTS = {
-    "gdp_g_clamp_value": None,
-    "moe_router_bias_space": "score",
-    "moe_shortcut_disable_mtp": False,
-}
 
+class NemotronShortcutVariant(msgspec.Struct, frozen=True, kw_only=True):
+    """Model-variant switches; older exports omit them, and the defaults are the
+    behavior those exports had."""
 
-def variant_setting(text_config: PretrainedConfig, name: str) -> Any:
-    return getattr(text_config, name, _VARIANT_DEFAULTS[name])
+    gdp_g_clamp_value: Optional[float] = None
+    moe_router_bias_space: Literal["score", "logit"] = "score"
+    moe_shortcut_disable_mtp: bool = False
+
+    @classmethod
+    def of(cls, text_config: PretrainedConfig) -> NemotronShortcutVariant:
+        settings = text_config.to_dict()
+        return msgspec.convert(
+            {k: settings[k] for k in cls.__struct_fields__ if k in settings}, cls
+        )
 
 
 def is_nemotron_shortcut_text_config(config: PretrainedConfig) -> bool:

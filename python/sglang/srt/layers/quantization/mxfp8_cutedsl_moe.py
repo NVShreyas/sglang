@@ -38,32 +38,38 @@ if TYPE_CHECKING:
 _MXFP8_BLOCK = 32
 
 
+def _mma_layout_scale(weight: torch.Tensor, scale: torch.Tensor) -> Parameter:
+    """The [E, rows, cols / 32] row-major UE8M0 scales of an [E, rows, cols]
+    E4M3 weight, swizzled into the CuTe-DSL kernel's MMA layout."""
+    from flashinfer.cute_dsl.utils import convert_row_major_sf_to_mma_layout
+
+    num_experts, rows, cols = weight.shape
+    if cols % _MXFP8_BLOCK != 0:
+        raise ValueError(
+            f"MXFP8 expert input dim {cols} is not a multiple of {_MXFP8_BLOCK}"
+        )
+    mma = convert_row_major_sf_to_mma_layout(
+        scale.data.view(torch.uint8),
+        m=rows,
+        k=cols,
+        num_groups=num_experts,
+        sf_vec_size=_MXFP8_BLOCK,
+    )
+    # The kernel checks the MMA view's exact strides: keep the view.
+    return Parameter(mma, requires_grad=False)
+
+
 class Mxfp8CuteDslMoEMethod(Fp8MoEMethod):
     """Serves an MXFP8 (block [1, 32], UE8M0 scales) checkpoint's experts with
     ``--moe-runner-backend flashinfer_cutedsl``."""
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        from flashinfer.cute_dsl.utils import convert_row_major_sf_to_mma_layout
-
-        for name in ("w13", "w2"):
-            weight = getattr(layer, f"{name}_weight")
-            scale = getattr(layer, f"{name}_weight_scale_inv")
-            num_experts, rows, cols = weight.shape
-            if cols % _MXFP8_BLOCK != 0:
-                raise ValueError(
-                    f"MXFP8 {name} input dim {cols} is not a multiple of {_MXFP8_BLOCK}"
-                )
-            mma = convert_row_major_sf_to_mma_layout(
-                scale.data.view(torch.uint8),
-                m=rows,
-                k=cols,
-                num_groups=num_experts,
-                sf_vec_size=_MXFP8_BLOCK,
-            )
-            # The kernel checks the MMA view's exact strides: keep the view.
-            setattr(
-                layer, f"{name}_weight_scale_inv", Parameter(mma, requires_grad=False)
-            )
+        layer.w13_weight_scale_inv = _mma_layout_scale(
+            layer.w13_weight, layer.w13_weight_scale_inv
+        )
+        layer.w2_weight_scale_inv = _mma_layout_scale(
+            layer.w2_weight, layer.w2_weight_scale_inv
+        )
         layer.w13_input_scale = None
         layer.w2_input_scale = None
 

@@ -31,7 +31,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.srt.configs.nemotron_shortcut import variant_setting
+from sglang.srt.configs.nemotron_shortcut import NemotronShortcutVariant
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -70,7 +70,7 @@ class NemotronShortcutMTPLayer(nn.Module):
             prefix=add_prefix("eh_proj", prefix),
         )
         # The draft worker's KV pool holds this one attention layer as layer 0.
-        if variant_setting(config, "moe_shortcut_disable_mtp"):
+        if NemotronShortcutVariant.of(config).moe_shortcut_disable_mtp:
             self.block = NemotronShortcutMoEAttentionLayer(
                 config, 0, quant_config, add_prefix("block", prefix), use_sdsa=False
             )

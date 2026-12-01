@@ -33,10 +33,10 @@ from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormG
 from sglang.srt.configs.nemotron_shortcut import (
     GDP_LAYER_TYPES,
     MOE_LAYER_TYPES,
+    NemotronShortcutVariant,
     gdp_conv_dim,
     gdp_key_dim,
     gdp_value_dim,
-    variant_setting,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.layernorm import RMSNorm
@@ -212,7 +212,7 @@ class NemotronShortcutGDPMixer(nn.Module):
         self.num_heads = config.gdp_num_heads // tp_size
         self.value_dim = gdp_value_dim(config) // tp_size
         self.conv_dim = gdp_conv_dim(config) // tp_size
-        self.g_clamp_value = variant_setting(config, "gdp_g_clamp_value")
+        self.g_clamp_value = NemotronShortcutVariant.of(config).gdp_g_clamp_value
         # in_proj rows: [z, V_0..V_{n-1}, K_0..K_{n-1}, Q, b_0..b_{n-1}, a].
         self.split_sizes = [
             self.value_dim,
@@ -493,7 +493,9 @@ class NemotronShortcutMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             routed_scaling_factor=self.routed_scaling_factor,
         )
-        logit_space = variant_setting(config, "moe_router_bias_space") == "logit"
+        logit_space = (
+            NemotronShortcutVariant.of(config).moe_router_bias_space == "logit"
+        )
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
