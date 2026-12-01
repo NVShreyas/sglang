@@ -455,6 +455,7 @@ class HostKVCache(abc.ABC):
         self.pin_memory = pin_memory
         self.device = device
         self.allocator = get_allocator_from_storage(allocator_type)
+        self.ns_share = allocator_type == "ns_share"
         self.can_use_write_back_jit = False
 
         self.dtype = dtype
@@ -470,6 +471,10 @@ class HostKVCache(abc.ABC):
             self.page_num = self.size // self.page_size
         else:
             if host_size > 0:
+                if allocator_type == "ns_share":
+                    from sglang.srt.mem_cache.ns_host_share import size_multiplier
+
+                    host_size = host_size * size_multiplier()
                 self.size = sync_fixed_hicache_size(
                     int(host_size * 1e9 // self.size_per_token), host_size
                 )
@@ -498,8 +503,13 @@ class HostKVCache(abc.ABC):
 
         # Verify there is enough available host memory.
         budget_device = self._transfer_device
+        _lengths = self.get_mapping_lengths()
+        if self.ns_share:
+            from sglang.srt.mem_cache.ns_host_share import scale_mapping_lengths
+
+            _lengths = scale_mapping_lengths(self.allocator, _lengths)
         allocation_bytes, available_bytes = host_memory_preflight(
-            self.get_mapping_lengths(), self.allocator, budget_device
+            _lengths, self.allocator, budget_device
         )
         if allocation_bytes > available_bytes:
             raise ValueError(

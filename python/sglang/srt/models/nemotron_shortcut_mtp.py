@@ -32,6 +32,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.nemotron_shortcut import NemotronShortcutVariant
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -120,6 +121,7 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
             text_config.vocab_size,
             text_config.hidden_size,
             prefix=add_prefix("model.language_model.embed_tokens", prefix),
+            use_attn_tp_group=is_dp_attention_enabled(),
         )
         self.mtp = NemotronShortcutMTPLayer(
             text_config, quant_config, prefix=add_prefix(_MTP_PREFIX[:-1], prefix)

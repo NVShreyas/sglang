@@ -1188,6 +1188,11 @@ class Envs:
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
     # explicitly to force on/off on any platform.
     SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(_default_hip)
+    # --load-balance-method prefix_hash: number of leading input token ids hashed
+    # to pick the DP rank, and the running+waiting imbalance vs the least-loaded
+    # rank beyond which a request spills there (losing its cache hit).
+    SGLANG_DP_PREFIX_HASH_TOKENS = EnvInt(256)
+    SGLANG_DP_PREFIX_HASH_SPILL = EnvInt(8)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine

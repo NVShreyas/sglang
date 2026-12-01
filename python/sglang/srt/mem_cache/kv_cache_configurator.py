@@ -3012,6 +3012,12 @@ class KVCacheConfigurator:
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
+            if self.is_draft_worker:
+                # SGLANG_NS_DCP_DRAFT=1 (needs SGLANG_NS_DCP=1): the MTP draft layer's K/V sharded like the target's.
+                from sglang.srt.mem_cache.ns_draft_dcp import NSDraftDcpKVPool, draft_dcp_enabled
+
+                if draft_dcp_enabled():
+                    pool_class = NSDraftDcpKVPool
         else:
             pool_class = QSATokenToKVPool
             extra_args.update(

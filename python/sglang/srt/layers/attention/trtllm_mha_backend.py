@@ -401,6 +401,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # page table on-device sized to this constant, so it never reads a runtime
         # max. See _fill_page_table_device.
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        # SGLANG_NS_DCP_DRAFT=1: the MTP draft's K/V pool is sharded by page owner (mem_cache/ns_draft_dcp.py). None = off.
+        self._ddcp = None
+        from sglang.srt.mem_cache.ns_draft_dcp import NSDraftDcpKVPool
+
+        if isinstance(model_runner.token_to_kv_pool, NSDraftDcpKVPool):
+            self._ddcp = model_runner.token_to_kv_pool
+            self._ddcp.exchange.ensure_dense(self.max_num_pages)
 
         # Forward metadata
         self.forward_metadata: Optional[TRTLLMMHAMetadata] = None
@@ -1228,6 +1235,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
         cache_loc = self._get_layer_cache_loc(layer, forward_batch)
+        if self._ddcp is not None:
+            cache_loc = self._ddcp.kv_local_loc(cache_loc)
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         # Layers without checkpoint KV scales fall back to the backend-owned
         # float32 ones tensor; letting the op synthesize one costs a fill
@@ -1789,6 +1798,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Run forward for decode using TRTLLM MHA kernel."""
+        if self._ddcp is not None:
+            raise NotImplementedError("SGLANG_NS_DCP_DRAFT: the draft decode path is not sharded (needs --speculative-num-steps 1)")
 
         use_fused_fp8_path = self._should_use_fused_fp8_path(
             save_kv_cache, k, forward_batch
@@ -1880,6 +1891,32 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _draft_dcp_rows(self, q, kv_cache, page_table, bmm1_scale, bmm2_scale, layer) -> torch.Tensor:
+        """SGLANG_NS_DCP_DRAFT: draft_extend_v2 rows (graph or eager) on the sharded draft K/V: one decode row per query token
+        over this rank's owned pages (all heads), then the o + lse exchange + combine of the target layers."""
+        if q.dtype != torch.float8_e4m3fn or self.q_data_type != torch.bfloat16:
+            raise NotImplementedError("SGLANG_NS_DCP_DRAFT needs fp8 K/V and bf16 activations")
+        ex = self._ddcp.exchange
+        md = self.forward_metadata
+        ql = md.max_seq_len_q
+        rows = q.shape[0]
+        bs = md.cache_seqlens_int32.shape[0]
+        if rows != bs * ql or rows > ex.RM:
+            raise RuntimeError(f"SGLANG_NS_DCP_DRAFT: draft rows {rows} (bs {bs} x {ql}) exceed the exchange rows {ex.RM}")
+        ex.ensure_dense(page_table.shape[1])
+        ex.push_q(q.reshape(rows, layer.tp_q_head_num, layer.head_dim).contiguous(), 0)
+
+        def call(q_all, bt, nre, o, lse):
+            with self._full_attn_kv_split_scope(window_left=-1, batch_size=q_all.shape[0], kv_cache=kv_cache):
+                flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                    query=q_all, kv_cache=kv_cache, workspace_buffer=self.workspace_buffer, block_tables=bt, seq_lens=nre,
+                    max_seq_len=self.max_kv_len, bmm1_scale=bmm1_scale, bmm2_scale=bmm2_scale,
+                    out_dtype=torch.bfloat16, kv_layout="HND", backend="trtllm-gen", return_lse=True, out=o, lse=lse,
+                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                )
+
+        return ex.attend_dense(rows, page_table, md.cache_seqlens_int32, ql, call)
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1927,14 +1964,21 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         ),
                     )
                 else:
+                    write_loc = KVWriteLoc.for_batch(
+                        forward_batch,
+                        window_locs=window_write_locs(
+                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                        ),
+                    )
+                    if self._ddcp is not None:
+                        write_loc = KVWriteLoc(
+                            self._ddcp.kv_local_loc(forward_batch.out_cache_loc).contiguous(),
+                            physical=write_loc.physical,
+                            window_locs=write_loc.window_locs,
+                        )
                     self.kv_layers.layer(layer.layer_id).store(
                         layer,
-                        KVWriteLoc.for_batch(
-                            forward_batch,
-                            window_locs=window_write_locs(
-                                self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                            ),
-                        ),
+                        write_loc,
                         k,
                         v,
                         *self._kv_write_scales(layer),
@@ -1960,11 +2004,19 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
         kv_pool_is_hnd = False
+        staged_pt = None
         if uses_native_fp4:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
             k_cache, v_cache = kv_cache
         else:
             k_cache_raw, v_cache_raw = self.kv_layers.read(layer.layer_id).kv()
+            if self._ddcp is not None and not uses_decode_kernel:
+                # Draft prefill extend, K/V sharded: gather every page of the batch from its owner and run the unchanged dense
+                # kernel on the staged copy (the cached prefix is no longer local).
+                k_stage, v_stage, staged_pt = self._ddcp.stage_pages(
+                    self.forward_metadata.page_table, forward_batch.seq_lens_cpu.tolist(), self.page_size
+                )
+                k_cache_raw, v_cache_raw = k_stage.view(k_cache_raw.dtype), v_stage.view(v_cache_raw.dtype)
             if not self.use_fmha_v2 or uses_decode_kernel:
                 # Decode and SM100 batch_context kernels require HND layout.
                 k_cache, v_cache = self._reshape_paged_kv_cache(
@@ -2002,6 +2054,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
+        if self._ddcp is not None:
+            if staged_pt is not None:
+                page_table = staged_pt
+            elif forward_batch.forward_mode.is_draft_extend_v2():
+                return self._draft_dcp_rows(q, kv_cache, page_table, bmm1_scale, bmm2_scale, layer)
 
         if uses_decode_kernel:
             if (

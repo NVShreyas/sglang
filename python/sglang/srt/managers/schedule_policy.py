@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 import os
 import random
+import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -99,6 +100,39 @@ if TYPE_CHECKING:
 # Note that this only clips the estimation in the scheduler but does not change the stop
 # condition. The request can still generate tokens until it hits the unclipped max_new_tokens.
 CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+
+# ns: length-blind admission (default off = stock behaviour). When on,
+# admission accounting never reads max_new_tokens, output_ids or ignore_eos:
+# each running request reserves ADMIT_R * new_token_ratio and each candidate is
+# charged ADMIT_R. Decode-fit / retraction stays stock.
+ADMIT_LENBLIND = os.environ.get("SGLANG_NS_ADMIT_LENBLIND", "0") == "1"
+ADMIT_R = int(os.environ.get("SGLANG_NS_ADMIT_R", "4096"))
+# Shadow log (off by default): per schedule tick, sum of the stock and the
+# length-blind running offsets and the pool headroom, to a per-process file.
+ADMIT_LOG = os.environ.get("SGLANG_NS_ADMIT_LOG", "0") == "1"
+_admit_log_file = None
+
+
+def _admit_log(line: str) -> None:
+    global _admit_log_file
+    if _admit_log_file is None:
+        _admit_log_file = open(
+            os.environ.get("SGLANG_NS_ADMIT_LOG_DIR", "/tmp")
+            + f"/ns_admit_log.{os.getpid()}.txt",
+            "a",
+            buffering=1,
+        )
+    _admit_log_file.write(line + "\n")
+
+
+def admit_mode_banner() -> str:
+    return (
+        f"ns admission: {'LENBLIND (constant reserve ADMIT_R=' + str(ADMIT_R) + ' x new_token_ratio)' if ADMIT_LENBLIND else 'STOCK (max_new_tokens clipped at ' + str(CLIP_MAX_NEW_TOKENS) + ', ratio 1.0 for ignore_eos)'}"
+        f"{', shadow log on' if ADMIT_LOG else ''}"
+    )
+
+
+logger.info(admit_mode_banner())
 
 
 @lru_cache(maxsize=1)
@@ -1196,6 +1230,8 @@ class PrefillAdder:
                     for r in running_batch.reqs
                 ]
             )
+            if ADMIT_LOG:
+                self._admit_log_tick(running_batch)
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
         self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
@@ -1269,7 +1305,19 @@ class PrefillAdder:
             else max_running_reqs * self.dllm_block_size
         )
 
-    def _get_running_request_total_token_offset(self, req: Req) -> int:
+    def _admit_new_tokens(self, req: Req) -> int:
+        """Candidate charge for a new request's decode room."""
+        if ADMIT_LENBLIND:
+            return ADMIT_R
+        stock = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        if ADMIT_LOG:
+            _admit_log(f"cand stock={stock} lenblind={ADMIT_R}")
+        return stock
+
+    def _offset_lenblind(self, req: Req) -> int:
+        return beam_decode_budget(req, ADMIT_R * self.new_token_ratio)
+
+    def _offset_stock(self, req: Req) -> int:
         # Fixed-length requests cannot benefit from the early-EOS estimate.
         ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
         return beam_decode_budget(
@@ -1280,6 +1328,29 @@ class PrefillAdder:
             )
             * ratio,
         )
+
+    def _get_running_request_total_token_offset(self, req: Req) -> int:
+        if ADMIT_LENBLIND:
+            return self._offset_lenblind(req)
+        return self._offset_stock(req)
+
+    def _admit_log_tick(self, running_batch) -> None:
+        try:
+            off_stock = sum(self._offset_stock(r) for r in running_batch.reqs)
+            off_lb = sum(self._offset_lenblind(r) for r in running_batch.reqs)
+            avail = self.memory_budget._available_and_evictable()
+            h_stock, h_lb = avail - off_stock, avail - off_lb
+            diff = int((h_stock > 0) != (h_lb > 0))
+            _admit_log(
+                f"tick t={time.time():.3f} n={len(running_batch.reqs)} "
+                f"ratio={self.new_token_ratio:.4f} avail={int(avail)} "
+                f"off_stock={int(off_stock)} off_lb={int(off_lb)} "
+                f"head_stock={int(h_stock)} head_lb={int(h_lb)} "
+                f"delta={int(off_stock - off_lb)} sign_differs={diff} "
+                f"mode={'lb' if ADMIT_LENBLIND else 'stock'}"
+            )
+        except Exception as e:  # shadow log must never affect scheduling
+            _admit_log(f"tick_error {e!r}")
 
     @property
     def rem_total_tokens(self):
@@ -1294,6 +1365,8 @@ class PrefillAdder:
         the remaining-then-clip order of add_one_req's max_new: clip-then-subtract
         would zero out a request that has already generated >= CLIP tokens but
         still has a long decode ahead, under-reserving its window."""
+        if ADMIT_LENBLIND:
+            return beam_decode_budget(req, ADMIT_R)
         return beam_decode_budget(
             req,
             min(
@@ -1733,6 +1806,8 @@ class PrefillAdder:
         # still write: rows up to extend_end are this block's or held already.
         if truncated:
             max_new_tokens = 0
+        elif ADMIT_LENBLIND:
+            max_new_tokens = self._admit_new_tokens(req)
         elif self.memory_budget.prices_by_demand:
             max_new_tokens = min(
                 max(
@@ -1744,9 +1819,7 @@ class PrefillAdder:
                 CLIP_MAX_NEW_TOKENS,
             )
         else:
-            max_new_tokens = min(
-                req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-            )
+            max_new_tokens = self._admit_new_tokens(req)
         self._update_prefill_budget(
             0,
             req.extend_len,
@@ -1873,9 +1946,7 @@ class PrefillAdder:
             prefix_tokens,
             req.extend_len,
             (
-                beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                )
+                beam_decode_budget(req, self._admit_new_tokens(req))
                 if not truncated
                 else 0
             ),
@@ -1889,9 +1960,7 @@ class PrefillAdder:
             cached_tokens=req.prefix_len,
             unfinished_input_len=cand_extend_input_len - new_len,
             deferred_max_new_tokens=(
-                beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                )
+                beam_decode_budget(req, self._admit_new_tokens(req))
                 if truncated
                 else 0
             ),
@@ -2061,7 +2130,7 @@ class PrefillAdder:
             self._update_prefill_budget(
                 0,
                 req.extend_len,
-                min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+                self._admit_new_tokens(req),
                 req.retracted_stain,
                 state_slots=self._state_slots_for_req(req),
                 request_rows=self._request_rows_for_req(req),
@@ -2103,9 +2172,7 @@ class PrefillAdder:
                 ),
                 # A budget that admitted the whole request commits the rest.
                 unfinished_input_len=cand_extend_input_len - trunc_len,
-                deferred_max_new_tokens=min(
-                    req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-                ),
+                deferred_max_new_tokens=self._admit_new_tokens(req),
                 admitted_chunk_limit=chunk_limit,
                 cached_tokens=req.prefix_len,
             )
@@ -2148,7 +2215,11 @@ class PrefillAdder:
         if self.chunked_req_waits:
             return AddReqResult.NO_TOKEN
 
-        if req.sampling_params.ignore_eos and self.tree_cache.disable:
+        if (
+            not ADMIT_LENBLIND
+            and req.sampling_params.ignore_eos
+            and self.tree_cache.disable
+        ):
             return self.add_one_req_ignore_eos(req, truncation_align_size)
 
         max_new = self._swa_new_tokens(req)
@@ -2277,9 +2348,7 @@ class PrefillAdder:
                     )
                     max_new_tokens = admission.max_new_tokens
                     if admission.is_chunked and not is_chunked:
-                        max_new_tokens = min(
-                            req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-                        )
+                        max_new_tokens = self._admit_new_tokens(req)
                     admission = _PrefillAdmission(
                         prefix_len,
                         extend_len,
@@ -2390,7 +2459,7 @@ class PrefillAdder:
             return AddReqResult.OTHER
 
         is_chunked = False
-        max_new_tokens = min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+        max_new_tokens = self._admit_new_tokens(req)
         tile_tokens = input_tokens
         if self.dllm_config is not None:
             assert truncation_align_size is None, (
@@ -2497,9 +2566,7 @@ class PrefillAdder:
                 else 0
             ),
             deferred_max_new_tokens=(
-                beam_decode_budget(
-                    req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-                )
+                beam_decode_budget(req, self._admit_new_tokens(req))
                 if admission.is_chunked
                 else 0
             ),
@@ -2543,7 +2610,7 @@ class PrefillAdder:
         min_tokens_to_remove = (
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
-            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            + self._admit_new_tokens(req)
             + self._request_slot_reserve_for_req(req)
             - self.rem_total_tokens
         )

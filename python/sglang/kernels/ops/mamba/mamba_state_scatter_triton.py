@@ -805,6 +805,18 @@ def scatter_mamba_states_after_mtp_verify(
     ssm_states = mamba_caches.temporal
     intermediate_state_cache = mamba_caches.intermediate_ssm
 
+    from sglang.kernels.ops.mamba.ns_commit_fused import COMMIT_MODE, commit_after_verify
+
+    if COMMIT_MODE and not skip_ssm:
+        # SGLANG_NS_COMMIT_FUSED: one launch for SSM main + track + conv windows (ns_commit_fused.py); =2 pairs with the in-place verify.
+        pairs1 = [(c, w) for c, w in zip(mamba_caches.conv, mamba_caches.intermediate_conv_window) if c.numel() > 0]
+        assert src_indices_raw is None and len(pairs1) == 1 and _conv_multi_eligible(pairs1)
+        commit_after_verify(
+            ssm_states, intermediate_state_cache, pairs1[0][0], pairs1[0][1], state_indices_tensor,
+            last_correct_step_indices, mamba_track_indices, mamba_steps_to_track, inplace=COMMIT_MODE >= 2,
+        )
+        return
+
     if ssm_states.numel() > 0 and not skip_ssm:
         fused_mamba_state_scatter_with_mask(
             ssm_states,

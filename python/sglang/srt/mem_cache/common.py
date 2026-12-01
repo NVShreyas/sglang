@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from array import array
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
+_NS_RP_LOG = os.environ.get("SGLANG_NS_RP_LOG", "0") == "1"
 
 
 def get_cp_sharded_padded_kv_segments(value):
@@ -240,6 +242,14 @@ def match_kv_cache(
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:
         req.kv.protect_prefix(match_result.cache_protected_len)
+    if _NS_RP_LOG:
+        # reprefill diagnosis: in=len(prompt+out so far), dev/host = mamba-limited device/host prefix, full = full-KV hit on any tier,
+        # br = mamba branching point this request will checkpoint at (None = none)
+        logger.info(
+            "RPLOG rid=%s in=%d dev=%d host=%d full=%d mhost=%d br=%s",
+            req.rid, len(token_ids), match_result.device_prefix_len, match_result.host_hit_length,
+            match_result.full_kv_hit_length, match_result.mamba_host_hit_length, match_result.mamba_branching_seqlen,
+        )
     return match_result
 
 

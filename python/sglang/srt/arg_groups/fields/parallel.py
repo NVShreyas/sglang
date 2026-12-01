@@ -95,13 +95,17 @@ class Parallel(msgspec.Struct):
     load_balance_method: A[
         str,
         Arg(
-            help="The load balancing strategy for data parallelism.",
+            help="The load balancing strategy for data parallelism. prefix_hash "
+            "routes by a hash of the first SGLANG_DP_PREFIX_HASH_TOKENS input "
+            "token ids (session-affine, keeps per-rank prefix cache hits), with "
+            "bounded spill (SGLANG_DP_PREFIX_HASH_SPILL) to the least-loaded rank.",
             choices=[
                 "auto",
                 "round_robin",
                 "follow_bootstrap_room",
                 "total_requests",
                 "total_tokens",
+                "prefix_hash",
             ],
         ),
     ] = "auto"
