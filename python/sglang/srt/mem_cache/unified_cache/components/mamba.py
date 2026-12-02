@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from sglang.srt.mem_cache import ns_state
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     EvictParams,
@@ -1025,6 +1026,9 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if ns_state.NO_DECODE_STATES and cache_len > len(req.origin_input_ids):
+                    # state on the generated path: a replayed next turn cannot resume from it
+                    return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (
