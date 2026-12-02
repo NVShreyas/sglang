@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from array import array
 from collections.abc import Iterable
 from typing import List, Optional
@@ -71,6 +72,9 @@ from sglang.srt.models.pixtral import PixtralHFVisionModel
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
+
+# Breakable prefill CUDA graph for the target (see NemotronShortcutModel.layers).
+_PREFILL_PCG = os.environ.get("SGLANG_NS_PREFILL_PCG", "0") == "1"
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: Optional[float]) -> torch.Tensor:
@@ -805,6 +809,31 @@ class NemotronShortcutModel(nn.Module):
                 vision_parent_config
             )
 
+    # Prefill graph (breakable CUDA graph) adapter, SGLANG_NS_PREFILL_PCG=1. The
+    # runner looks for the module that owns `.layers` and calls it as
+    # forward(input_ids, positions, forward_batch, input_embeds=...); this wrapper
+    # exposes that surface over the text stack (text-only, no vision).
+    @property
+    def layers(self):
+        if not _PREFILL_PCG:
+            raise AttributeError("layers")
+        return self.language_model.layers
+
+    @property
+    def supports_hybrid_prefill_graph(self) -> bool:
+        return _PREFILL_PCG
+
+    @property
+    def hybrid_prefill_graph_dense_layers(self):
+        return {
+            i
+            for i, t in enumerate(self.language_model.config.layer_types)
+            if t == "mlp"
+        }
+
+    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+        return self.language_model(input_ids, forward_batch, input_embeds)
+
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
@@ -866,7 +895,14 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if self.has_vision and input_embeds is None:
+        if _PREFILL_PCG and not forward_batch.contains_mm_inputs():
+            # The prefill graph replaces self.model.forward; route through it (not language_model directly).
+            if input_embeds is None:
+                input_embeds = self.model.language_model.embed_tokens(input_ids)
+            hidden_states = self.model(
+                input_ids, positions, forward_batch, input_embeds=input_embeds
+            )
+        elif self.has_vision and input_embeds is None:
             hidden_states = general_mm_embed_routine(
                 input_ids=input_ids,
                 forward_batch=forward_batch,

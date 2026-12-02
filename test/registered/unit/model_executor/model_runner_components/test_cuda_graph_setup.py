@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+    has_hybrid_graph_handlers,
     has_standard_gqa_for_all_local_layers,
     index_attention_layers_by_global_id,
 )
@@ -148,6 +149,21 @@ def test_shared_kv_layers_keep_distinct_graph_entries():
     duplicate = RadixAttention(4, 16, 1.0, 2, layer_id=0)
     with pytest.raises(ValueError, match="duplicate attention layer_id: 0"):
         index_attention_layers_by_global_id([owner, duplicate], [None, None])
+
+
+def test_hybrid_graph_handlers_accept_declared_dense_layers():
+    # Layer 1 is a plain MLP block: no attention layer, no MoE layer.
+    attention_layers = [object(), None, object()]
+    moe_layers = [None, None, object()]
+    kwargs = dict(
+        attention_layers=attention_layers,
+        moe_layers=moe_layers,
+        start_layer=0,
+        end_layer=3,
+    )
+    assert not has_hybrid_graph_handlers(**kwargs)
+    assert not has_hybrid_graph_handlers(**kwargs, dense_layers={2})
+    assert has_hybrid_graph_handlers(**kwargs, dense_layers={1})
 
 
 if __name__ == "__main__":
