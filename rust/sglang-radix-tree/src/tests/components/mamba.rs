@@ -2907,3 +2907,22 @@ fn release_after_a_restore_and_relock_keeps_the_other_lock() {
     assert_eq!(tc.evictable_size_(MAMBA), 1);
     assert_eq!(tc.protected_size_(MAMBA), 0);
 }
+
+#[test]
+fn refresh_lru_match_end_bumps_host_only_node_when_keepfresh_hostlru() {
+    let mut tc = mamba_core(/* page_size = */ 1);
+    let [a, b] = chain::<2>(&mut tc);
+    set_mamba_host(&mut tc, a, 1);
+    set_mamba_host(&mut tc, b, 2);
+    tc.host_lru_list_mut(MAMBA).insert_mru(a);
+    tc.host_lru_list_mut(MAMBA).insert_mru(b);
+    let mut mamba = mamba_component();
+    // Off: host LRU keeps insertion order.
+    mamba.refresh_lru(&mut tc, LRURefreshPhase::MatchEnd, a);
+    assert_eq!(lru_order(tc.host_lru_list(MAMBA)), vec![b, a]);
+    // On: the matched host-only node moves to the MRU end; no device LRU change.
+    mamba.keepfresh_hostlru = true;
+    mamba.refresh_lru(&mut tc, LRURefreshPhase::MatchEnd, a);
+    assert_eq!(lru_order(tc.host_lru_list(MAMBA)), vec![a, b]);
+    assert!(lru_order(tc.device_lru_list(MAMBA)).is_empty());
+}

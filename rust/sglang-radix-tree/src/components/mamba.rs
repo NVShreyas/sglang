@@ -28,6 +28,9 @@ pub struct MambaComponent {
     mamba_max_states_per_path: Option<usize>,
     /// Host checkpoints count as a device-prefix match.
     mamba_host_only_checkpoint: bool,
+    /// A match also bumps a host-only checkpoint in the host LRU
+    /// (SGLANG_NS_KEEPFRESH_HOSTLRU=1; needs mamba_host_only_checkpoint).
+    pub(crate) keepfresh_hostlru: bool,
     /// state_cost prefill cost coefficients (d, e); None keeps the LRU walk.
     state_cost: Option<(f64, f64)>,
 }
@@ -51,6 +54,8 @@ impl MambaComponent {
             mamba_checkpoint_grid: least_common_multiple(mamba_cache_chunk_size, params.page_size),
             mamba_max_states_per_path: params.mamba_max_states_per_path,
             mamba_host_only_checkpoint: params.mamba_host_only_checkpoint,
+            keepfresh_hostlru: params.mamba_host_only_checkpoint
+                && std::env::var("SGLANG_NS_KEEPFRESH_HOSTLRU").is_ok_and(|v| v == "1"),
             state_cost: params.state_cost,
         }
     }
@@ -363,6 +368,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 if tree_core.arena.has_device_value(node_id, MAMBA) {
                     tree_core.device_lru_list_mut(MAMBA).reset_node_mru(node_id);
                     self.cost_mark_used_(tree_core, node_id);
+                } else if self.keepfresh_hostlru
+                    && tree_core.arena.has_host_value(node_id, MAMBA)
+                    && tree_core.host_lru_list(MAMBA).in_list(Some(node_id))
+                {
+                    tree_core.host_lru_list_mut(MAMBA).reset_node_mru(node_id);
                 }
             }
             LRURefreshPhase::InsertEnd => {}

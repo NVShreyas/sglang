@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
@@ -116,6 +117,11 @@ class MambaComponent(TreeComponent):
         )
 
         self.host_only_checkpoint = host_only_mamba_checkpoint()
+        # A match/touch also bumps a host-only checkpoint in the host LRU.
+        self.keepfresh_hostlru = (
+            self.host_only_checkpoint
+            and os.environ.get("SGLANG_NS_KEEPFRESH_HOSTLRU", "0") == "1"
+        )
         # HiCache state
         self._mamba_pool_host = None  # set to host mamba pool when HiCache enabled
 
@@ -176,6 +182,13 @@ class MambaComponent(TreeComponent):
                 if node.component_data[ct].value is not None:
                     self.tree_core.lru_lists[ct].reset_node_mru(node)
                     self._cost_mark_used(node)
+                elif (
+                    self.keepfresh_hostlru
+                    and node.component_data[ct].host_value is not None
+                ):
+                    host_lru = self.tree_core.host_lru_lists[ct]
+                    if host_lru.in_list(node):
+                        host_lru.reset_node_mru(node)
             case LRURefreshPhase.INSERT_END:
                 return
             case _:
