@@ -63,6 +63,7 @@ from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import nemotron_shortcut_fused as _fz
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
@@ -72,10 +73,20 @@ from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
+# Fused wide-residual / router / relu2 glue kernels (SGLANG_NS_FUSE_GLUE=1, default off).
+_FUSE = _fz.FUSE_GLUE
+
 
 def clamped_relu2(x: torch.Tensor, clamp_value: Optional[float]) -> torch.Tensor:
     """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
     taken in FP32 as in the reference."""
+    if (
+        _FUSE
+        and clamp_value is not None
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
+        return _fz.clamped_relu2_fused(x, clamp_value)
     if clamp_value is not None:
         x = (clamp_value * torch.tanh(x.float() / clamp_value)).to(x.dtype)
     return torch.square(F.relu(x))
@@ -106,6 +117,12 @@ class NemotronShortcutWideResidualRead(nn.Module):
         read = torch.matmul(factors, _split_streams(streams, self.num_streams))
         return read.to(self.out_dtype)
 
+    def fused_coeff(self) -> torch.Tensor:
+        c = self.__dict__.get("_fz_coeff")
+        if c is None:
+            c = self.__dict__["_fz_coeff"] = _fz.read_coeff(self.logit.data)
+        return c
+
 
 class NemotronShortcutWideResidualConnection(nn.Module):
     """Branch read with its own coefficients; write Y_k = gamma_k X_k + 2 sigmoid(w_k) U."""
@@ -123,6 +140,18 @@ class NemotronShortcutWideResidualConnection(nn.Module):
             else None
         )
         self.out_dtype = torch.get_default_dtype()
+
+    def fused_read_coeff(self) -> torch.Tensor:
+        c = self.__dict__.get("_fz_rc")
+        if c is None:
+            c = self.__dict__["_fz_rc"] = _fz.read_coeff(self.read_logit.data)
+        return c
+
+    def fused_write_coeffs(self):
+        c = self.__dict__.get("_fz_wc")
+        if c is None:
+            c = self.__dict__["_fz_wc"] = _fz.write_coeffs(self)
+        return c
 
     def read(self, streams: torch.Tensor) -> torch.Tensor:
         factors = torch.sigmoid(self.read_logit).to(streams.dtype)
@@ -277,6 +306,13 @@ class NemotronShortcutGDPMixer(nn.Module):
         """g.clamp_min(-c) applied through a: the kernels form
         g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
         a <= log(expm1(c * exp(-A_log))) - dt_bias."""
+        if _FUSE and a.dtype == torch.bfloat16 and a.stride(-1) == 1:
+            b = self.__dict__.get("_fz_bound")
+            if b is None:
+                b = self.__dict__["_fz_bound"] = _fz.decay_bound(
+                    self.A_log.data, self.dt_bias.data, self.g_clamp_value
+                )
+            return _fz.clamp_decay_fused(a, b)
         bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
         upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
         return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
@@ -426,6 +462,20 @@ def route_logit_space(
     return topk_weights, topk_ids.to(torch.int32)
 
 
+def route_logit_space_fused(
+    *,
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """route_logit_space as one kernel (selection order differs: descending)."""
+    return _fz.route_logit_topk(
+        gating_output.float().contiguous(), bias, topk, renormalize
+    )
+
+
 def _check_clamped_relu2_backend() -> None:
     """The experts' soft-clamped squared ReLU runs on Marlin (W4A16), Triton (the
     BF16 MTP experts) and FlashInfer's CuTe-DSL NVFP4 / MXFP8 MoE
@@ -507,7 +557,8 @@ class NemotronShortcutMoE(nn.Module):
             correction_bias=None if logit_space else self.gate.e_score_correction_bias,
             custom_routing_function=(
                 functools.partial(
-                    route_logit_space, bias=self.gate.e_score_correction_bias
+                    route_logit_space_fused if _FUSE else route_logit_space,
+                    bias=self.gate.e_score_correction_bias,
                 )
                 if logit_space
                 else None
@@ -554,8 +605,11 @@ class NemotronShortcutMoE(nn.Module):
         self.reduce_routed = get_parallel().tp_size > 1
 
     def forward(
-        self, routed_input: torch.Tensor, shared_input: torch.Tensor
-    ) -> torch.Tensor:
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        defer_shared_add: bool = False,
+    ):
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
         router_logits = torch.mm(
             routed_input, self.gate.weight.t(), out_dtype=torch.float32
@@ -568,8 +622,16 @@ class NemotronShortcutMoE(nn.Module):
         if self.fc2_norm is not None:
             routed = self.fc2_norm(routed)
         out, _ = self.fc2_latent_proj(routed)
-        if self.shared_experts is not None:
-            out = out + self.shared_experts(shared_input)
+        shared = (
+            self.shared_experts(shared_input)
+            if self.shared_experts is not None
+            else None
+        )
+        if defer_shared_add:
+            # The fused layer adds the shared output inside its closing write kernel.
+            return out, shared
+        if shared is not None:
+            out = out + shared
         return out
 
 
@@ -618,9 +680,30 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
             else:
                 self.self_attn = mixer
 
+    def _forward_fused(self, streams, forward_batch):
+        rc = self.residual_connection
+        ln = self.input_layernorm
+        _, (branch_input,) = _fz.wide_step(
+            streams,
+            eps=ln.variance_epsilon,
+            reads=[(rc.fused_read_coeff(), ln.weight.data)],
+        )
+        if self.is_mlp:
+            update = self.mlp(branch_input)
+        elif self.uses_gdp:
+            update = self.mixer(branch_input, forward_batch)
+        else:
+            update = self.self_attn(branch_input, forward_batch)
+        gamma, wgt = rc.fused_write_coeffs()
+        write = (update.to(torch.bfloat16).contiguous(), None, gamma, wgt)
+        streams, _ = _fz.wide_step(streams, eps=ln.variance_epsilon, write=write)
+        return streams
+
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if _FUSE and streams.dtype == torch.float32 and streams.is_contiguous():
+            return self._forward_fused(streams, forward_batch)
         branch_input = self.input_layernorm(self.residual_connection.read(streams))
         if self.is_mlp:
             update = self.mlp(branch_input)
@@ -680,9 +763,58 @@ class ShortcutMoELayer(nn.Module):
         else:
             self.self_attn = mixer
 
+    def _forward_fused(self, streams, forward_batch):
+        eps = self.input_layernorm.variance_epsilon
+        _, (routed_input, mixer_input) = _fz.wide_step(
+            streams,
+            eps=eps,
+            reads=[
+                (
+                    self.shortcut_read.fused_coeff(),
+                    self.shortcut_input_layernorm.weight.data,
+                ),
+                (
+                    self.mixer_residual_connection.fused_read_coeff(),
+                    self.input_layernorm.weight.data,
+                ),
+            ],
+        )
+        mixer = self.mixer if self.uses_gdp else self.self_attn
+        mixer_out = mixer(mixer_input, forward_batch).to(torch.bfloat16).contiguous()
+        gamma, wgt = self.mixer_residual_connection.fused_write_coeffs()
+        streams, (shared_input,) = _fz.wide_step(
+            streams,
+            eps=eps,
+            write=(mixer_out, None, gamma, wgt),
+            reads=[
+                (
+                    self.moe_residual_connection.fused_read_coeff(),
+                    self.pre_moe_layernorm.weight.data,
+                )
+            ],
+        )
+        update, shared = self.moe(routed_input, shared_input, defer_shared_add=True)
+        gamma, wgt = self.moe_residual_connection.fused_write_coeffs()
+        write = (
+            update.to(torch.bfloat16).contiguous(),
+            None if shared is None else shared.to(torch.bfloat16).contiguous(),
+            gamma,
+            wgt,
+        )
+        streams, _ = _fz.wide_step(streams, eps=eps, write=write)
+        return streams
+
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if (
+            _FUSE
+            and self.shortcut_read is not None
+            and self.shortcut_post_norm is None
+            and streams.dtype == torch.float32
+            and streams.is_contiguous()
+        ):
+            return self._forward_fused(streams, forward_batch)
         routed_read = (
             streams if self.shortcut_read is None else self.shortcut_read(streams)
         )
@@ -782,6 +914,13 @@ class NemotronShortcutTextModel(nn.Module):
             streams = streams.float()
         for layer in self.layers:
             streams = layer(streams, forward_batch)
+        if _FUSE and streams.dtype == torch.float32 and streams.is_contiguous():
+            _, (out,) = _fz.wide_step(
+                streams,
+                eps=self.norm.variance_epsilon,
+                reads=[(self.residual_readout.fused_coeff(), self.norm.weight.data)],
+            )
+            return out
         return self.norm(self.residual_readout(streams))
 
 
