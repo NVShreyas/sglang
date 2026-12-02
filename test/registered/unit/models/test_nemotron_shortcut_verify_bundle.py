@@ -327,7 +327,7 @@ class TestTextModelDispatch(CustomTestCase):
         self.assertEqual(tuple(streams.shape), (8, 12))
 
     def test_switch_off_or_large_step_keeps_the_plain_loop(self):
-        for rows, bundle in ((8, False), (ns._BUNDLE_MAX_ROWS + 1, True)):
+        for rows, bundle in ((8, False), (ns._QUANT_MAX_ROWS + 1, True)):
             out, model = self._run(rows, bundle=bundle)
             self.assertEqual(out, "plain")
             model._forward_bundled.assert_not_called()

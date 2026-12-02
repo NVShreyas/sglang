@@ -28,6 +28,12 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.srt.models.nemotron_shortcut_quant import (
+    _zero_pad_rows,
+    nvfp4_quant_block,
+    quant_shape,
+)
+
 FUSE_GLUE = os.environ.get("SGLANG_NS_FUSE_GLUE", "0") == "1"
 # Variants, selected against torch on real hardware.
 _FMA_WRITE = os.environ.get("SGLANG_NS_FUSE_FMA_WRITE", "1") == "1"
@@ -36,7 +42,29 @@ _WARPS = int(os.environ.get("SGLANG_NS_FUSE_WARPS", "4"))
 
 
 @triton.jit
-def _read_norm(y0, y1, y2, F, NW, OUT, row, offs, m, H, eps, READ_ORDER: tl.constexpr):
+def _read_norm(
+    y0,
+    y1,
+    y2,
+    F,
+    NW,
+    OUT,
+    row,
+    offs,
+    m,
+    H,
+    eps,
+    READ_ORDER: tl.constexpr,
+    GS,
+    Q,
+    SF,
+    M,
+    PADM,
+    QUANT: tl.constexpr,
+    STORE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    PCOLS: tl.constexpr,
+):
     f0 = tl.load(F)
     f1 = tl.load(F + 1)
     f2 = tl.load(F + 2)
@@ -51,7 +79,14 @@ def _read_norm(y0, y1, y2, F, NW, OUT, row, offs, m, H, eps, READ_ORDER: tl.cons
     rstd = libdevice.rsqrt(var + eps)
     w = tl.load(NW + offs, mask=m, other=0.0).to(tl.float32)
     o = ((xb * rstd) * w).to(tl.bfloat16)
-    tl.store(OUT + row * H + offs, o, mask=m)
+    if STORE:
+        tl.store(OUT + row * H + offs, o, mask=m)
+    if QUANT:
+        # NVFP4-quantize the bf16-rounded activation for the next GEMM (the stand-alone
+        # fp4_quantize launch it replaces sees the same stored tensor).
+        xq = tl.reshape(o.to(tl.float32), [BLOCK // 16, 16])
+        nvfp4_quant_block(xq, tl.load(GS), row, Q, SF, H, H // 16, BLOCK // 16, PCOLS)
+        _zero_pad_rows(SF, M, PADM, H // 16, BLOCK // 16, PCOLS)
 
 
 @triton.jit
@@ -70,6 +105,14 @@ def _wide_step_kernel(
     O1,
     H: tl.constexpr,
     eps,
+    GS0,
+    Q0,
+    SF0,
+    GS1,
+    Q1,
+    SF1,
+    M,
+    PADM,
     HAS_WRITE: tl.constexpr,
     HAS_U2: tl.constexpr,
     HAS_RET: tl.constexpr,
@@ -77,6 +120,11 @@ def _wide_step_kernel(
     FMA_WRITE: tl.constexpr,
     READ_ORDER: tl.constexpr,
     BLOCK: tl.constexpr,
+    QUANT0: tl.constexpr = False,
+    STORE0: tl.constexpr = True,
+    QUANT1: tl.constexpr = False,
+    STORE1: tl.constexpr = True,
+    PCOLS: tl.constexpr = 0,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
@@ -110,9 +158,62 @@ def _wide_step_kernel(
         tl.store(so + H + offs, x1, mask=m)
         tl.store(so + 2 * H + offs, x2, mask=m)
     if NREAD >= 1:
-        _read_norm(x0, x1, x2, F0, NW0, O0, row, offs, m, H, eps, READ_ORDER)
+        _read_norm(
+            x0,
+            x1,
+            x2,
+            F0,
+            NW0,
+            O0,
+            row,
+            offs,
+            m,
+            H,
+            eps,
+            READ_ORDER,
+            GS0,
+            Q0,
+            SF0,
+            M,
+            PADM,
+            QUANT0,
+            STORE0,
+            BLOCK,
+            PCOLS,
+        )
     if NREAD >= 2:
-        _read_norm(x0, x1, x2, F1, NW1, O1, row, offs, m, H, eps, READ_ORDER)
+        _read_norm(
+            x0,
+            x1,
+            x2,
+            F1,
+            NW1,
+            O1,
+            row,
+            offs,
+            m,
+            H,
+            eps,
+            READ_ORDER,
+            GS1,
+            Q1,
+            SF1,
+            M,
+            PADM,
+            QUANT1,
+            STORE1,
+            BLOCK,
+            PCOLS,
+        )
+
+
+class Fp4Act(tuple):
+    """(packed fp4 [M, K/2], e4m3 scales [padM, K/16 padded]) produced in-register by a
+    fused producer; accepted by NVFP4 linears with _accepts_prequantized_fp4."""
+
+    @property
+    def shape(self):
+        return (self[0].shape[0], self[0].shape[1] * 2)
 
 
 def wide_step(
@@ -123,15 +224,31 @@ def wide_step(
     write=None,
 ):
     """streams: (M, 3H) fp32. write = (u1, u2_or_None, gamma_or_None, wgt) -> new streams.
-    reads = [(f[3] fp32, norm_weight[H] bf16), ...] (<=2): bf16 RMSNorm outputs.
-    Returns (streams, [outs])."""
+    reads = [(f[3] fp32, norm_weight[H] bf16[, gs fp32[1], store_bf16]), ...] (<=2).
+    A read with gs also emits the NVFP4 quantization of its output as an Fp4Act (and no
+    bf16 tensor when store_bf16 is False). Returns (streams, [outs])."""
     M, H3 = streams.shape
     H = H3 // 3
     nread = len(reads)
     assert nread <= 2
-    outs = [
-        torch.empty(M, H, dtype=torch.bfloat16, device=streams.device) for _ in reads
-    ]
+    outs = []
+    qs = []
+    for r in reads:
+        gs = r[2] if len(r) > 2 else None
+        store = r[3] if len(r) > 3 else True
+        qs.append(gs)
+        if gs is None:
+            outs.append(torch.empty(M, H, dtype=torch.bfloat16, device=streams.device))
+        else:
+            padm, nb, pcols = quant_shape(M, H)
+            q = torch.empty(M, H // 2, dtype=torch.uint8, device=streams.device)
+            sf = torch.empty(padm, pcols, dtype=torch.uint8, device=streams.device)
+            bf = (
+                torch.empty(M, H, dtype=torch.bfloat16, device=streams.device)
+                if store
+                else None
+            )
+            outs.append((Fp4Act((q, sf.view(torch.float8_e4m3fn))), bf))
     if write is not None:
         u1, u2, gamma, wgt = write
         so = torch.empty_like(streams)
@@ -139,12 +256,32 @@ def wide_step(
         u1 = u2 = gamma = wgt = None
         so = streams
     dummy = streams
-    f0, w0, o0 = (
-        (reads[0][0], reads[0][1], outs[0]) if nread > 0 else (dummy, dummy, dummy)
-    )
-    f1, w1, o1 = (
-        (reads[1][0], reads[1][1], outs[1]) if nread > 1 else (dummy, dummy, dummy)
-    )
+
+    def parts(i):
+        if i >= nread:
+            return dummy, dummy, dummy, dummy, dummy, False, True
+        r = reads[i]
+        if qs[i] is None:
+            return r[0], r[1], outs[i], dummy, dummy, False, True
+        act, bf = outs[i]
+        return (
+            r[0],
+            r[1],
+            bf if bf is not None else dummy,
+            qs[i],
+            (act[0], act[1].view(torch.uint8)),
+            True,
+            bf is not None,
+        )
+
+    f0, w0, o0, gs0, qq0, quant0, store0 = parts(0)
+    f1, w1, o1, gs1, qq1, quant1, store1 = parts(1)
+    q0, sf0 = qq0 if quant0 else (dummy, dummy)
+    q1, sf1 = qq1 if quant1 else (dummy, dummy)
+    pcols = 0
+    padm = 0
+    if quant0 or quant1:
+        padm, _, pcols = quant_shape(M, H)
     if M > 0:
         _wide_step_kernel[(M,)](
             streams,
@@ -161,6 +298,14 @@ def wide_step(
             o1,
             H,
             eps,
+            gs0,
+            q0,
+            sf0,
+            gs1,
+            q1,
+            sf1,
+            M,
+            padm,
             HAS_WRITE=write is not None,
             HAS_U2=u2 is not None,
             HAS_RET=gamma is not None,
@@ -168,10 +313,19 @@ def wide_step(
             FMA_WRITE=_FMA_WRITE,
             READ_ORDER=_READ_ORDER,
             BLOCK=triton.next_power_of_2(H),
+            QUANT0=quant0,
+            STORE0=store0,
+            QUANT1=quant1,
+            STORE1=store1,
+            PCOLS=pcols,
             num_warps=_WARPS,
             enable_fp_fusion=False,
         )
-    return so, outs
+    res = []
+    for i in range(nread):
+        o = outs[i]
+        res.append(o if qs[i] is None else (o[0] if o[1] is None else o))
+    return so, res
 
 
 # ----------------------------------------------------------------------------
@@ -251,6 +405,64 @@ def _relu2_kernel(X, Y, n, clamp, BLOCK: tl.constexpr):
     y = (clamp * t).to(tl.bfloat16)
     r = tl.maximum(y, 0.0).to(tl.float32)
     tl.store(Y + offs, (r * r).to(tl.bfloat16), mask=m)
+
+
+@triton.jit
+def _relu2_fp4_kernel(
+    X,
+    GS,
+    Q,
+    SF,
+    M,
+    PADM,
+    clamp,
+    N: tl.constexpr,
+    TILE: tl.constexpr,
+    NBFULL: tl.constexpr,
+    PCOLS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * TILE + tl.arange(0, TILE)
+    m = offs < N
+    x = tl.load(X + row.to(tl.int64) * N + offs, mask=m, other=0.0).to(tl.float32)
+    t = libdevice.tanh(libdevice.div_rn(x, clamp))
+    y = (clamp * t).to(tl.bfloat16)
+    r = tl.maximum(y, 0.0).to(tl.float32)
+    o = (r * r).to(tl.bfloat16)
+    xq = tl.reshape(o.to(tl.float32), [TILE // 16, 16])
+    nvfp4_quant_block(
+        xq, tl.load(GS), row, Q, SF, N, N // 16, TILE // 16, PCOLS, tile * (TILE // 16)
+    )
+    if tile == 0:
+        _zero_pad_rows(SF, M, PADM, N // 16, NBFULL, PCOLS)
+
+
+def clamped_relu2_fp4(x: torch.Tensor, clamp_value: float, gs: torch.Tensor):
+    """clamped_relu2_fused + NVFP4 quantization of its output for the next GEMM (one kernel)."""
+    assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.shape[-1] % 64 == 0
+    M, N = x.shape
+    padm, nb, pcols = quant_shape(M, N)
+    q = torch.empty(M, N // 2, dtype=torch.uint8, device=x.device)
+    sf = torch.empty(padm, pcols, dtype=torch.uint8, device=x.device)
+    TILE = 512
+    if M:
+        _relu2_fp4_kernel[(M, triton.cdiv(N, TILE))](
+            x,
+            gs,
+            q,
+            sf,
+            M,
+            padm,
+            float(clamp_value),
+            N=N,
+            TILE=TILE,
+            NBFULL=triton.next_power_of_2(nb),
+            PCOLS=pcols,
+            num_warps=2,
+            enable_fp_fusion=False,
+        )
+    return Fp4Act((q, sf.view(torch.float8_e4m3fn)))
 
 
 def clamped_relu2_fused(x: torch.Tensor, clamp_value: float) -> torch.Tensor:

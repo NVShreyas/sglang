@@ -66,6 +66,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import nemotron_shortcut_fused as _fz
+from sglang.srt.models import nemotron_shortcut_quant as _fq
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
@@ -79,11 +80,20 @@ logger = logging.getLogger(__name__)
 _FUSE = _fz.FUSE_GLUE
 # Fused GDP target-verify glue (SGLANG_NS_FUSE_GDP_VERIFY=1, needs the fused glue; default off).
 _FUSE_GDP_VERIFY = _gv.FUSE_GDP_VERIFY and _FUSE
+# SGLANG_NS_FUSE_DECODE_QUANT=1 (needs SGLANG_NS_FUSE_GLUE=1, default off): the NVFP4 activation
+# quantization in front of the next GEMM is done in-register by the producer (wide-residual
+# read, relu2) instead of by a stand-alone launch. Decode / verify sized steps only.
+_FUSE_QUANT = _fq.FUSE_DECODE_QUANT and _FUSE
+# SGLANG_NS_GATED_NORM_QUANT=1 (needs SGLANG_NS_FUSE_GDP_VERIFY=1, default off): in the GDP verify
+# branch, the gated RMSNorm and the NVFP4 quantization of its output for out_proj are one launch.
+_GATED_NORM_QUANT = (
+    os.environ.get("SGLANG_NS_GATED_NORM_QUANT", "0") == "1" and _FUSE_GDP_VERIFY
+)
 # SGLANG_NS_DECODE_BUNDLE=1 (needs SGLANG_NS_FUSE_GLUE=1, default off): each layer's closing
 # wide_step write runs in the same launch as the next layer's reads, and the GDP verify glue is
 # folded into the conv launch (see gdp_verify_fused.py).
 _DECODE_BUNDLE = os.environ.get("SGLANG_NS_DECODE_BUNDLE", "0") == "1" and _FUSE
-_BUNDLE_MAX_ROWS = 1024  # decode / verify sized steps only; larger (prefill) steps keep the unbundled loop
+_QUANT_MAX_ROWS = 1024  # decode / verify sized steps only; larger (prefill) steps keep the unbundled loop and the stock quant
 # SGLANG_NS_GEMM_OVERLAP (bitmask, needs SGLANG_NS_FUSE_GLUE=1, default off): run the independent
 # small GEMM chains of a block concurrently inside the decode CUDA graph. Same kernels and inputs,
 # so bit-identical; only the graph topology changes. Bits:
@@ -148,6 +158,34 @@ def _row_reduce(lin, out):
             return get_parallel().tp_group.all_reduce(out)
         return tensor_model_parallel_all_reduce(out)
     return out
+
+
+def _fp4_gs(lin) -> Optional[torch.Tensor]:
+    """The activation global scale of an NVFP4 W4A4 linear that can take an in-register
+    quantized (Fp4Act) input, else None."""
+    c = lin.__dict__.get("_ns_gs", 0)
+    if isinstance(c, int):
+        from sglang.srt.layers.quantization.fp4_utils import (
+            get_fp4_gemm_runner_backend,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4LinearMethod,
+        )
+
+        qm = getattr(lin, "quant_method", None)
+        ok = (
+            isinstance(qm, ModelOptFp4LinearMethod)
+            and qm.quant_mode == "w4a4"
+            and not qm.quant_config.is_awq
+            and not get_fp4_gemm_runner_backend().is_marlin()
+            and lin.input_size_per_partition % 64 == 0
+            and getattr(lin, "weights_padding_cols", 0) == 0
+        )
+        c = lin.input_scale_inv if ok else None
+        if ok:
+            lin._accepts_prequantized_fp4 = True
+        lin.__dict__["_ns_gs"] = c
+    return c
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: Optional[float]) -> torch.Tensor:
@@ -285,12 +323,31 @@ class NemotronShortcutMLP(nn.Module):
         )
 
     def forward_partial(self, x: torch.Tensor) -> torch.Tensor:
-        """up -> relu2 -> down, without the TP all-reduce (see _row_reduce)."""
+        """up -> relu2 (+ NVFP4 quant) -> down, without the TP all-reduce (see _row_reduce)."""
         x, _ = self.up_proj(x)
+        if (gs := self._fp4_relu2_scale(x)) is not None:
+            return _row_partial(
+                self.down_proj, _fz.clamped_relu2_fp4(x, self.clamp_value, gs)
+            )
         return _row_partial(self.down_proj, clamped_relu2(x, self.clamp_value))
+
+    def _fp4_relu2_scale(self, x: torch.Tensor) -> Optional[torch.Tensor]:
+        """The down_proj activation scale when relu2 can emit the quantized input directly."""
+        if (
+            _FUSE_QUANT
+            and self.clamp_value is not None
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.shape[0] <= _QUANT_MAX_ROWS
+        ):
+            return _fp4_gs(self.down_proj)
+        return None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
+        if (gs := self._fp4_relu2_scale(x)) is not None:
+            x, _ = self.down_proj(_fz.clamped_relu2_fp4(x, self.clamp_value, gs))
+            return x
         x, _ = self.down_proj(clamped_relu2(x, self.clamp_value))
         return x
 
@@ -387,6 +444,19 @@ class NemotronShortcutGDPMixer(nn.Module):
             a, b = gates(a, b, self._decay_bound())
             core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
             core = core.reshape(-1, self.value_dim)
+            if _GATED_NORM_QUANT and (gs := _fp4_gs(self.out_proj)) is not None:
+                from sglang.kernels.ops.attention.fla.layernorm_gated import (
+                    ns_gated_rmsnorm_fp4,
+                )
+
+                r = ns_gated_rmsnorm_fp4(
+                    core, self.norm.weight, z, self.norm.eps, self.norm.group_size, gs
+                )
+                if r is not None:
+                    out, _ = self.out_proj(
+                        _fz.Fp4Act((r[0], r[1].view(torch.float8_e4m3fn)))
+                    )
+                    return out
             out, _ = self.out_proj(self.norm(core, z))
             return out
         if self.g_clamp_value is not None:
@@ -509,7 +579,7 @@ class NemotronShortcutAttention(nn.Module):
             and _FUSE
             and self.indexer is not None
             and _decode_like(forward_batch)
-            and 0 < hidden_states.shape[0] <= _BUNDLE_MAX_ROWS
+            and 0 < hidden_states.shape[0] <= _QUANT_MAX_ROWS
             and torch.cuda.is_current_stream_capturing()
         )
         # indexer q / k projections beside the qkv chain (independent, same input)
@@ -739,7 +809,7 @@ class NemotronShortcutMoE(nn.Module):
             _GEMM_OVERLAP
             and _decode_like(forward_batch)
             and self.shared_experts is not None
-            and 0 < rows <= _BUNDLE_MAX_ROWS
+            and 0 < rows <= _QUANT_MAX_ROWS
             and torch.cuda.is_current_stream_capturing()
         )
 
@@ -864,16 +934,21 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
     def bundle_ok(self, streams):
         return streams.dtype == torch.float32 and streams.is_contiguous()
 
-    def first_reads(self):
+    def first_reads(self, rows):
         rc = self.residual_connection
         ln = self.input_layernorm
-        return ln.variance_epsilon, [(rc.fused_read_coeff(), ln.weight.data)]
+        read = (rc.fused_read_coeff(), ln.weight.data)
+        if _FUSE_QUANT and rows <= _QUANT_MAX_ROWS and (self.uses_gdp or self.is_mlp):
+            gs = _fp4_gs(self.mlp.up_proj if self.is_mlp else self.mixer.in_proj)
+            if gs is not None:
+                read = read + (gs, False)
+        return ln.variance_epsilon, [read]
 
     def _forward_fused(self, streams, forward_batch, pre_reads=None, defer_write=False):
         rc = self.residual_connection
         ln = self.input_layernorm
         if pre_reads is None:
-            eps, reads = self.first_reads()
+            eps, reads = self.first_reads(streams.shape[0])
             _, (branch_input,) = _fz.wide_step(streams, eps=eps, reads=reads)
         else:
             (branch_input,) = pre_reads
@@ -962,22 +1037,27 @@ class ShortcutMoELayer(nn.Module):
             and streams.is_contiguous()
         )
 
-    def first_reads(self):
+    def first_reads(self, rows):
+        quant = _FUSE_QUANT and rows <= _QUANT_MAX_ROWS
+        mixer_read = (
+            self.mixer_residual_connection.fused_read_coeff(),
+            self.input_layernorm.weight.data,
+        )
+        if quant and self.uses_gdp and (gs := _fp4_gs(self.mixer.in_proj)) is not None:
+            mixer_read = mixer_read + (gs, False)
         return self.input_layernorm.variance_epsilon, [
             (
                 self.shortcut_read.fused_coeff(),
                 self.shortcut_input_layernorm.weight.data,
             ),
-            (
-                self.mixer_residual_connection.fused_read_coeff(),
-                self.input_layernorm.weight.data,
-            ),
+            mixer_read,
         ]
 
     def _forward_fused(self, streams, forward_batch, pre_reads=None, defer_write=False):
         eps = self.input_layernorm.variance_epsilon
+        quant = _FUSE_QUANT and streams.shape[0] <= _QUANT_MAX_ROWS
         if pre_reads is None:
-            _, reads = self.first_reads()
+            _, reads = self.first_reads(streams.shape[0])
             _, (routed_input, mixer_input) = _fz.wide_step(
                 streams, eps=eps, reads=reads
             )
@@ -996,16 +1076,19 @@ class ShortcutMoELayer(nn.Module):
                 pre = self.moe.routed_prep(routed_input)
         mixer_out = mixer(mixer_input, forward_batch).to(torch.bfloat16).contiguous()
         gamma, wgt = self.mixer_residual_connection.fused_write_coeffs()
+        shared_read = (
+            self.moe_residual_connection.fused_read_coeff(),
+            self.pre_moe_layernorm.weight.data,
+        )
+        if quant and self.moe.shared_experts is not None:
+            gs = _fp4_gs(self.moe.shared_experts.up_proj)
+            if gs is not None:
+                shared_read = shared_read + (gs, False)
         streams, (shared_input,) = _fz.wide_step(
             streams,
             eps=eps,
             write=(mixer_out, None, gamma, wgt),
-            reads=[
-                (
-                    self.moe_residual_connection.fused_read_coeff(),
-                    self.pre_moe_layernorm.weight.data,
-                )
-            ],
+            reads=[shared_read],
         )
         update, shared = self.moe(
             routed_input,
@@ -1136,7 +1219,7 @@ class NemotronShortcutTextModel(nn.Module):
             streams = streams.float()
         if (
             _DECODE_BUNDLE
-            and streams.shape[0] <= _BUNDLE_MAX_ROWS
+            and streams.shape[0] <= _QUANT_MAX_ROWS
             and streams.dtype == torch.float32
             and streams.is_contiguous()
         ):
@@ -1161,10 +1244,11 @@ class NemotronShortcutTextModel(nn.Module):
         bit-identical)."""
         pend = None
         pre = None
+        rows = streams.shape[0]
         for layer in self.layers:
             ok = hasattr(layer, "bundle_ok") and layer.bundle_ok(streams)
             if ok and pend is not None:
-                eps, reads = layer.first_reads()
+                eps, reads = layer.first_reads(rows)
                 streams, pre = _fz.wide_step(streams, eps=eps, write=pend, reads=reads)
                 pend = None
             elif pend is not None:

@@ -100,8 +100,8 @@ class TestOverlapDispatch(CustomTestCase):
         self.assertFalse(self._ok(moe, fb=_batch()))  # prefill / extend
         self.assertFalse(self._ok(moe, fb=None))
         self.assertFalse(self._ok(moe, rows=0))
-        self.assertFalse(self._ok(moe, rows=ns._BUNDLE_MAX_ROWS + 1))
-        self.assertTrue(self._ok(moe, rows=ns._BUNDLE_MAX_ROWS))
+        self.assertFalse(self._ok(moe, rows=ns._QUANT_MAX_ROWS + 1))
+        self.assertTrue(self._ok(moe, rows=ns._QUANT_MAX_ROWS))
         self.assertFalse(self._ok(_moe(shared=False)))
 
     def test_forward_stays_sequential_unless_deferred_and_ok(self):
