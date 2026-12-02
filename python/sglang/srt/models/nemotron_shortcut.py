@@ -84,6 +84,70 @@ _FUSE_GDP_VERIFY = _gv.FUSE_GDP_VERIFY and _FUSE
 # folded into the conv launch (see gdp_verify_fused.py).
 _DECODE_BUNDLE = os.environ.get("SGLANG_NS_DECODE_BUNDLE", "0") == "1" and _FUSE
 _BUNDLE_MAX_ROWS = 1024  # decode / verify sized steps only; larger (prefill) steps keep the unbundled loop
+# SGLANG_NS_GEMM_OVERLAP (bitmask, needs SGLANG_NS_FUSE_GLUE=1, default off): run the independent
+# small GEMM chains of a block concurrently inside the decode CUDA graph. Same kernels and inputs,
+# so bit-identical; only the graph topology changes. Bits:
+#   1 = fc1 beside router + top-k, 2 = shared expert beside the routed branch,
+#   4 = indexer q / k projections beside qkv,
+#   8 = router / top-k / fc1 of the routed branch beside the mixer (it only needs the block input).
+# 14 is the usual setting.
+_GEMM_OVERLAP_MASK = int(os.environ.get("SGLANG_NS_GEMM_OVERLAP", "0") or 0) & 15
+_GEMM_OVERLAP = _GEMM_OVERLAP_MASK != 0 and _FUSE
+_OV_STREAMS: dict = {}
+
+
+def _ov_streams():
+    dev = torch.cuda.current_device()
+    st = _OV_STREAMS.get(dev)
+    if st is None:
+        st = _OV_STREAMS[dev] = (
+            torch.cuda.Stream(),
+            torch.cuda.Stream(),
+            torch.cuda.Stream(),
+        )
+    return st
+
+
+def _decode_like(forward_batch) -> bool:
+    """Full-CUDA-graph step kinds (decode, target-verify, draft-extend). Prefill is captured
+    piecewise, where a fork/join could straddle graph pieces, so it never overlaps."""
+    fm = getattr(forward_batch, "forward_mode", None)
+    if fm is None:
+        return False
+    return any(
+        bool(getattr(fm, n)())
+        for n in ("is_decode_or_idle", "is_target_verify", "is_draft_extend_v2")
+        if hasattr(fm, n)
+    )
+
+
+def _row_partial(lin, x):
+    """RowParallelLinear.forward up to (excluding) the all-reduce; the matching
+    reduction is `_row_reduce`."""
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+        use_symmetric_memory,
+    )
+    from sglang.srt.layers.dp_attention import is_allocation_symmetric
+
+    with use_symmetric_memory(
+        get_parallel().tp_group,
+        disabled=lin.tp_group is None or not is_allocation_symmetric(),
+    ):
+        return lin.quant_method.apply(lin, x, bias=None)
+
+
+def _row_reduce(lin, out):
+    from sglang.srt.distributed.utils import get_group_rank_size
+    from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
+
+    _, tp_size = get_group_rank_size(lin.tp_group)
+    if (
+        (lin.reduce_results and tp_size > 1) or lin.use_decode_attn_tp
+    ) and not should_skip_mlp_all_reduce():
+        if lin.parallel_group == "tp":
+            return get_parallel().tp_group.all_reduce(out)
+        return tensor_model_parallel_all_reduce(out)
+    return out
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: Optional[float]) -> torch.Tensor:
@@ -219,6 +283,11 @@ class NemotronShortcutMLP(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("down_proj", prefix),
         )
+
+    def forward_partial(self, x: torch.Tensor) -> torch.Tensor:
+        """up -> relu2 -> down, without the TP all-reduce (see _row_reduce)."""
+        x, _ = self.up_proj(x)
+        return _row_partial(self.down_proj, clamped_relu2(x, self.clamp_value))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
@@ -435,13 +504,35 @@ class NemotronShortcutAttention(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        ov = (
+            _GEMM_OVERLAP_MASK & 4
+            and _FUSE
+            and self.indexer is not None
+            and _decode_like(forward_batch)
+            and 0 < hidden_states.shape[0] <= _BUNDLE_MAX_ROWS
+            and torch.cuda.is_current_stream_capturing()
+        )
+        # indexer q / k projections beside the qkv chain (independent, same input)
+        if ov:
+            cur = torch.cuda.current_stream()
+            s1, s2, _ = _ov_streams()
+            s1.wait_stream(cur)
+            s2.wait_stream(cur)
+            with torch.cuda.stream(s1):
+                index_q, _ = self.indexer.q_proj(hidden_states)
+            with torch.cuda.stream(s2):
+                index_k, _ = self.indexer.k_proj(hidden_states)
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
         else:
-            index_q, _ = self.indexer.q_proj(hidden_states)
-            index_k, _ = self.indexer.k_proj(hidden_states)
+            if ov:
+                cur.wait_stream(s1)
+                cur.wait_stream(s2)
+            else:
+                index_q, _ = self.indexer.q_proj(hidden_states)
+                index_k, _ = self.indexer.k_proj(hidden_states)
             out = self.attn(
                 q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
             )
@@ -633,18 +724,79 @@ class NemotronShortcutMoE(nn.Module):
         # Each rank's experts give a partial latent sum, reduced before fc2_norm.
         self.reduce_routed = get_parallel().tp_size > 1
 
-    def forward(
-        self,
-        routed_input: torch.Tensor,
-        shared_input: torch.Tensor,
-        defer_shared_add: bool = False,
-    ):
+    def routed_prep(self, routed_input: torch.Tensor):
+        """Router + top-k + fc1 latent projection: everything of the routed branch before the experts."""
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
         router_logits = torch.mm(
             routed_input, self.gate.weight.t(), out_dtype=torch.float32
         )
         topk_output = self.topk(routed_input, router_logits)
         latent, _ = self.fc1_latent_proj(routed_input)
+        return latent, topk_output
+
+    def overlap_ok(self, rows: int, forward_batch=None) -> bool:
+        return (
+            _GEMM_OVERLAP
+            and _decode_like(forward_batch)
+            and self.shared_experts is not None
+            and 0 < rows <= _BUNDLE_MAX_ROWS
+            and torch.cuda.is_current_stream_capturing()
+        )
+
+    def _forward_overlap(
+        self, routed_input: torch.Tensor, shared_input: torch.Tensor, pre=None
+    ):
+        """Decode-graph topology: the shared expert (side stream 2) runs beside the whole routed
+        branch, and fc1 (side stream 1) beside the router + top-k. Kernels, operands and
+        all-reduce order are unchanged (no collective runs off the main stream)."""
+        cur = torch.cuda.current_stream()
+        s1, s2, s3 = _ov_streams()
+        ov_fc1, ov_shared = bool(_GEMM_OVERLAP_MASK & 1), bool(_GEMM_OVERLAP_MASK & 2)
+        if ov_shared:
+            s2.wait_stream(cur)
+            with torch.cuda.stream(s2):
+                shared_partial = self.shared_experts.forward_partial(shared_input)
+        # `pre` was prepared beside the mixer on s3 (see ShortcutMoELayer._forward_fused)
+        if pre is not None:
+            cur.wait_stream(s3)
+            latent, topk_output = pre
+        else:
+            if ov_fc1:
+                s1.wait_stream(cur)
+                with torch.cuda.stream(s1):
+                    latent, _ = self.fc1_latent_proj(routed_input)
+            else:
+                latent, _ = self.fc1_latent_proj(routed_input)
+            router_logits = torch.mm(
+                routed_input, self.gate.weight.t(), out_dtype=torch.float32
+            )
+            topk_output = self.topk(routed_input, router_logits)
+            if ov_fc1:
+                cur.wait_stream(s1)
+        routed = self.experts(latent, topk_output)
+        if self.reduce_routed:
+            routed = tensor_model_parallel_all_reduce(routed)
+        if self.fc2_norm is not None:
+            routed = self.fc2_norm(routed)
+        out, _ = self.fc2_latent_proj(routed)
+        if ov_shared:
+            cur.wait_stream(s2)
+        else:
+            shared_partial = self.shared_experts.forward_partial(shared_input)
+        shared = _row_reduce(self.shared_experts.down_proj, shared_partial)
+        return out, shared
+
+    def forward(
+        self,
+        routed_input: torch.Tensor,
+        shared_input: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+        defer_shared_add: bool = False,
+        pre=None,
+    ):
+        if defer_shared_add and self.overlap_ok(routed_input.shape[0], forward_batch):
+            return self._forward_overlap(routed_input, shared_input, pre)
+        latent, topk_output = self.routed_prep(routed_input)
         routed = self.experts(latent, topk_output)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
@@ -832,6 +984,16 @@ class ShortcutMoELayer(nn.Module):
         else:
             routed_input, mixer_input = pre_reads
         mixer = self.mixer if self.uses_gdp else self.self_attn
+        pre = None
+        if _GEMM_OVERLAP_MASK & 8 and self.moe.overlap_ok(
+            routed_input.shape[0], forward_batch
+        ):
+            # routed branch up to the experts needs only the block input: run it beside the mixer
+            cur = torch.cuda.current_stream()
+            s3 = _ov_streams()[2]
+            s3.wait_stream(cur)
+            with torch.cuda.stream(s3):
+                pre = self.moe.routed_prep(routed_input)
         mixer_out = mixer(mixer_input, forward_batch).to(torch.bfloat16).contiguous()
         gamma, wgt = self.mixer_residual_connection.fused_write_coeffs()
         streams, (shared_input,) = _fz.wide_step(
@@ -845,7 +1007,13 @@ class ShortcutMoELayer(nn.Module):
                 )
             ],
         )
-        update, shared = self.moe(routed_input, shared_input, defer_shared_add=True)
+        update, shared = self.moe(
+            routed_input,
+            shared_input,
+            forward_batch,
+            defer_shared_add=True,
+            **({"pre": pre} if pre is not None else {}),
+        )
         gamma, wgt = self.moe_residual_connection.fused_write_coeffs()
         write = (
             update.to(torch.bfloat16).contiguous(),
@@ -881,7 +1049,7 @@ class ShortcutMoELayer(nn.Module):
         shared_input = self.pre_moe_layernorm(
             self.moe_residual_connection.read(streams)
         )
-        update = self.moe(routed_input, shared_input)
+        update = self.moe(routed_input, shared_input, forward_batch)
         if self.shortcut_post_norm is not None:
             update = self.shortcut_post_norm(update)
         return self.moe_residual_connection.write(streams, update)

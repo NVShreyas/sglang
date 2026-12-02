@@ -26,6 +26,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.mamba.ns_commit_fused import COMMIT_MODE
+
 FUSE_GDP_VERIFY = os.environ.get("SGLANG_NS_FUSE_GDP_VERIFY", "0") == "1"
 # SGLANG_NS_DECODE_BUNDLE=1: gates_prep, seed_state and the cake output zero-fill run as extra
 # programs of the conv launch (causal_conv1d_update glue=...), 4 launches -> 1 per GDP layer.
@@ -46,6 +48,14 @@ if VERIFY_KERNEL_MODE not in (0, 1, 2):
     )
 if VERIFY_KERNEL_MODE >= 2 and not DECODE_BUNDLE:
     raise ValueError("SGLANG_NS_GDP_VERIFY_KERNEL=2 needs SGLANG_NS_DECODE_BUNDLE=1")
+# SGLANG_NS_COMMIT_FUSED=1: one launch commits the accepted mamba state after verify (bit-identical
+# copies, kernels/ops/mamba/ns_commit_fused.py). =2: the verify kernel also writes the last draft
+# token's state straight into the live slot, and the commit only restores rejected rows; =2 needs
+# SGLANG_NS_GDP_VERIFY_KERNEL=2 (checked at import time).
+if COMMIT_MODE not in (0, 1, 2):
+    raise ValueError(f"SGLANG_NS_COMMIT_FUSED must be 0, 1 or 2, got {COMMIT_MODE}")
+if COMMIT_MODE >= 2 and VERIFY_KERNEL_MODE < 2:
+    raise ValueError("SGLANG_NS_COMMIT_FUSED=2 needs SGLANG_NS_GDP_VERIFY_KERNEL=2")
 _PENDING = {}
 
 
@@ -268,6 +278,7 @@ def verify_cake(
             g2.sc,
             float(K**-0.5),
             state_src=lc.temporal if VERIFY_KERNEL_MODE >= 2 else None,
+            inplace=COMMIT_MODE >= 2,
         )
         return cout.view(M, H, V)
     out, _ = cake_gated_delta_product_mtp(

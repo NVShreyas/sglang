@@ -30,6 +30,7 @@ program); extend runs the dense TRT-LLM path unless some row sees more keys.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -47,6 +48,10 @@ if TYPE_CHECKING:
 
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
+# SGLANG_NS_ATTNGLUE_HOIST=1 (default off, bit-identical): build the layer-invariant verify rows
+# (arange, // draft_tokens, positions + 1, int32 cast) once per forward instead of once per
+# attention layer, and cast q, k and v to fp8 in one launch (ns_attn_glue.py).
+_ATTNGLUE_HOIST = os.environ.get("SGLANG_NS_ATTNGLUE_HOIST", "0") == "1"
 
 
 class SdsaRows(msgspec.Struct, frozen=True):
@@ -154,6 +159,52 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
 
     @staticmethod
+    def _verify_rows_once(forward_batch: ForwardBatch, num_rows: int) -> SdsaRows:
+        """_verify_rows shared by all layers of one forward. The key follows the tensor
+        identity, so a graph capture never reuses an eager warmup's result."""
+        if not _ATTNGLUE_HOIST:
+            return SdsaAttnBackend._verify_rows(forward_batch, num_rows)
+        pos = forward_batch.positions
+        key = (
+            torch.cuda.is_current_stream_capturing(),
+            pos.data_ptr(),
+            pos._version,
+            num_rows,
+        )
+        c = getattr(forward_batch, "_ns_verify_rows", None)
+        if c is None or c[0] != key:
+            c = (key, SdsaAttnBackend._verify_rows(forward_batch, num_rows))
+            forward_batch._ns_verify_rows = c
+        return c[1]
+
+    def _qkv_fp8_once(self, q, k, v, layer):
+        """One launch for the q / k / v fp8 casts of this layer (ns_attn_glue.py), when the stock
+        path would cast them one by one (fp8 KV cache, no per-tensor scales). The casts after
+        this see fp8 inputs and skip. Bit-identical."""
+        if (
+            not _ATTNGLUE_HOIST
+            or self.data_type != torch.float8_e4m3fn
+            or layer.k_scale is not None
+            or layer.v_scale is not None
+            or q.dtype != torch.bfloat16
+            or k.dtype != torch.bfloat16
+            or v.dtype != torch.bfloat16
+            or q.dim() < 2
+        ):
+            return q, k, v
+        n = q.shape[0]
+        if (
+            q.numel() % n
+            or k.numel() % n
+            or not (q.stride(-1) == k.stride(-1) == v.stride(-1) == 1)
+        ):
+            return q, k, v
+        from sglang.srt.layers.attention.ns_attn_glue import qkv_to_fp8
+
+        qo, ko, vo = qkv_to_fp8(q.reshape(n, -1), k, v)
+        return qo.view(q.shape), ko, vo
+
+    @staticmethod
     def _decode_rows(forward_batch: ForwardBatch) -> SdsaRows:
         seq_lens = forward_batch.seq_lens
         return SdsaRows(
@@ -179,6 +230,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         sdsa_index_k: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
+        q, k, v = self._qkv_fp8_once(q, k, v, layer)
         if save_kv_cache:
             self._store(layer, forward_batch, k, v, sdsa_index_k)
         return self._sparse_attention(
@@ -201,6 +253,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if forward_batch.forward_mode.is_target_verify():
             # Always sparse: verify runs under a captured graph, and the sparse
             # path is exact for short contexts too.
+            q, k, v = self._qkv_fp8_once(q, k, v, layer)
             if save_kv_cache:
                 self._store(layer, forward_batch, k, v, sdsa_index_k)
             return self._sparse_attention(
@@ -208,7 +261,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 layer,
                 forward_batch,
                 sdsa_index_q,
-                self._verify_rows(forward_batch, q.shape[0]),
+                self._verify_rows_once(forward_batch, q.shape[0]),
             )
         if not self.extend_is_sparse:
             # Every row sees at most index_topk keys: dense attention is exact.
@@ -257,7 +310,13 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
 
         num_rows = q.shape[0]
         num_heads, head_dim = layer.tp_q_head_num, layer.head_dim
-        out_dtype = q.dtype
+        # q may arrive already fp8 (SGLANG_NS_ATTNGLUE_HOIST casts it once per layer): the
+        # activation dtype is then bf16.
+        out_dtype = (
+            torch.bfloat16
+            if _ATTNGLUE_HOIST and q.dtype == torch.float8_e4m3fn
+            else q.dtype
+        )
         q = q.reshape(num_rows, num_heads, head_dim)
         if self.data_type == torch.float8_e4m3fn:
             # trtllm-gen takes the query in the cache's FP8.

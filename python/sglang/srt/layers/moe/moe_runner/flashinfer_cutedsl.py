@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional
@@ -384,8 +386,9 @@ def ensure_cutedsl_wrapper(
             situ_beta=layer.moe_runner_config.gemm1_alpha,
             situ_linear_beta=layer.moe_runner_config.gemm1_clamp_limit,
         )
-    with torch.inference_mode(False):
-        layer._cutedsl_wrapper = CuteDslMoEWrapper(
+
+    def _build_wrapper(swap_ab):
+        return CuteDslMoEWrapper(
             num_experts=layer.num_experts,
             top_k=top_k,
             hidden_size=layer.hidden_size,
@@ -401,10 +404,20 @@ def ensure_cutedsl_wrapper(
                 layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),
             quant_mode=quant_mode,
-            swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
+            swap_ab=swap_ab,
             **situ_kwargs,
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
+
+    with torch.inference_mode(False):
+        layer._cutedsl_wrapper = _build_wrapper(
+            use_cutedsl_moe_swap_ab(layer.w13_weight.device)
+        )
+        if _NOSWAP_EXT and quant_mode == "w4a4" and layer._cutedsl_wrapper.swap_ab:
+            # Second wrapper, swap_ab=False, same weights (non-gated: no re-layout), used for
+            # extend-sized batches only. It holds no persistent M-sized buffers; per-call buffers
+            # come from the graph pool at capture.
+            layer._cutedsl_wrapper._noswap = _build_wrapper(False)
 
         if quant_mode == "mxfp8":
             ones = torch.ones(
@@ -486,6 +499,49 @@ class CuteDslFp4MoeQuantInfo(MoeQuantInfo):
     down_gemm_overlap_args: Optional[DownGemmOverlapArgs] = None
 
 
+# SGLANG_NS_MOE_NOSWAP_EXT=1 (default off): extend-sized batches (M >= SGLANG_NS_MOE_NOSWAP_MIN_M,
+# default 6144) run a second CuteDslMoEWrapper with swap_ab=False (gather + activation GEMM1,
+# finalize-fused GEMM2; same weights, scales and per-token quantization). Decode, verify and
+# small extends keep swap_ab. The non-swap wrapper runs at one fixed tactic, set below or by
+# SGLANG_NS_MOE_NOSWAP_TACTIC=<json>; "none" leaves the choice to flashinfer's default/tuner.
+_NOSWAP_EXT = os.environ.get("SGLANG_NS_MOE_NOSWAP_EXT", "0") == "1"
+_NOSWAP_MIN_M = int(os.environ.get("SGLANG_NS_MOE_NOSWAP_MIN_M", "6144"))
+
+
+def _noswap_tactic():
+    raw = os.environ.get("SGLANG_NS_MOE_NOSWAP_TACTIC")
+    if raw == "none":
+        return None
+    if not raw:  # best non-swap tactic of a tactic sweep at M=16384
+        raw = "[128, [[128, 256], [1, 1], false], [[128, 128], [1, 2], false]]"
+
+    def fix(t):
+        return tuple(fix(i) for i in t) if isinstance(t, list) else t
+
+    return fix(json.loads(raw))
+
+
+_NOSWAP_TACTIC = _noswap_tactic()
+if _NOSWAP_EXT:
+    logger.info(
+        "non-swap MoE for extend: M >= %d runs non-swap cute-dsl, tactic %s; "
+        "decode/small keep swap_ab",
+        _NOSWAP_MIN_M,
+        _NOSWAP_TACTIC,
+    )
+
+
+def _select_wrapper(quant_info, num_rows):
+    """The wrapper to run and its extra run() arguments: the non-swap wrapper at its fixed tactic
+    for extend-sized batches when enabled, otherwise the default wrapper with no extra arguments."""
+    wrapper = quant_info.wrapper
+    if _NOSWAP_EXT and num_rows >= _NOSWAP_MIN_M:
+        noswap = getattr(wrapper, "_noswap", None)
+        if noswap is not None and quant_info.use_per_token_activation:
+            return noswap, {"tactic": _NOSWAP_TACTIC}
+    return wrapper, {}
+
+
 @register_fused_func("none", "flashinfer_cutedsl")
 def fused_experts_none_to_flashinfer_cutedsl_fp4(
     dispatch_output: StandardDispatchOutput,
@@ -553,7 +609,9 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
             seq_len, hidden_size // _FP4_SF_VEC_SIZE
         )
 
-    output = quant_info.wrapper.run(
+    wrapper, extra = _select_wrapper(quant_info, x_fp4.shape[0])
+    output = wrapper.run(
+        **extra,
         x=x_fp4,
         x_sf=x_sf,
         token_selected_experts=topk_ids,

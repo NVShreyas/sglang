@@ -4,6 +4,7 @@ Source of truth = flashinfer's installed generated kernel; this file patches its
      predicated `st.global.v4.f32` (same bytes stored: bit-identical results);
   2. (SRC mode) the initial state is read from a separate `state_src` pointer (the live pool), so the seed copy
      live->scratch is not needed. Slot validity uses max(pool sizes) passed as state_size_p0.
+  3. (inplace mode, SGLANG_NS_COMMIT_FUSED=2) the snapshot of the LAST draft token is stored to the live pool slot.
 Built with nvcc -cubin (sm_100a), launched with cuLaunchKernel on the current torch stream (graph-capturable)."""
 
 import ctypes
@@ -53,7 +54,7 @@ _ST = re.compile(
 )
 
 
-def patch(text, vec=True, src=True):
+def patch(text, vec=True, src=True, inplace=False):
     t = text
     if vec:
         ms = list(_ST.finditer(t))
@@ -69,7 +70,9 @@ def patch(text, vec=True, src=True):
             pos = g[3].end()
             vals = ", ".join(f'"f"({x.group(2)})' for x in g)
             out.append(
-                'asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.f32 [%0], {%1, %2, %3, %4}; }" :: "l"(reinterpret_cast<uint64_t>(&state['
+                'asm volatile("{ .reg .pred p_; setp.ne.b32 p_, %5, 0; @p_ st.global.v4.f32 [%0], {%1, %2, %3, %4}; }" :: "l"(reinterpret_cast<uint64_t>(&'
+                + ("st_w" if inplace else "state")
+                + "["
                 + g[0].group(1)
                 + "])), "
                 + vals
@@ -87,16 +90,29 @@ def patch(text, vec=True, src=True):
             1,
         )
         assert "state_src) {" in t
+    if inplace:
+        # In-place commit: the LAST token's snapshot goes to the live pool slot it was seeded from
+        # (every thread stores exactly the elements it loaded, and all loads precede the token
+        # loop), so the post-verify commit only restores rejected rows.
+        assert vec and src
+        a = "long long snap_base = (long long)safe_slot * state_stride_p0 + head_rows_off;"
+        assert t.count(a) == 1, t.count(a)
+        t = t.replace(
+            a,
+            a
+            + " float* st_w = state; if (t_1 == num_tokens - 1) { st_w = state_src;"
+            + " snap_base = read_rows_base; snap_valid = 1; }",
+        )
     return t
 
 
-def _load(vec, src):
-    key = (vec, src)
+def _load(vec, src, inplace=False):
+    key = (vec, src, inplace)
     if key in _MODS:
         return _MODS[key]
     src_path = _src_path()
     text = open(src_path).read()
-    t = patch(text, vec, src)
+    t = patch(text, vec, src, inplace)
     h = hashlib.md5(t.encode()).hexdigest()[:12]
     d = os.environ.get("SGLANG_NS_GDP_VERIFY_CACHE", "/tmp/sglang_gdp_verify_kernel")
     os.makedirs(d, exist_ok=True)
@@ -166,10 +182,11 @@ def cake_verify(
     scale,
     vec=True,
     state_src=None,
+    inplace=False,
 ):
     """q [B,T,H,128] k [B,T,3,H,128] v [B,T,3,H,64] bf16 (dense last dim), state = scratch pool [P,H,64,128] fp32,
     read_idx [B] int32 (slots of state_src if given else of state), scatter_idx [B,T] int32, out [B,T,H,64] bf16 (zeroed)."""
-    mod, fn = _load(vec, True)
+    mod, fn = _load(vec, True, inplace)
     B, T, H = q.shape[0], q.shape[1], q.shape[2]
     k, v, b = (
         k.flatten(1, 2),
