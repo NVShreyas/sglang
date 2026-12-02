@@ -31,6 +31,10 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.gdp_verify_fused import (
+    FUSE_GDP_VERIFY,
+    verify_cake,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
@@ -314,16 +318,19 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
         )
         self.track_plan: Optional[GDPTrackPlan] = None
+        self._g2 = None  # per-forward verify prep tables (gdp_verify_fused.py)
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self.track_plan = None
+        self._g2 = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
         self.track_plan = None
+        self._g2 = None
         metadata = self.forward_metadata
         mode = forward_batch.forward_mode
         if (
@@ -468,6 +475,13 @@ class GDPAttnBackend(MambaAttnBackendBase):
         return out.unsqueeze(0)
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        if (
+            FUSE_GDP_VERIFY
+            and mixed_qkv.stride(-1) == 1
+            and a.is_contiguous()
+            and b.is_contiguous()
+        ):
+            return verify_cake(self, layer, forward_batch, mixed_qkv, a, b)
         metadata = self.forward_metadata
         if metadata.retrieve_parent_token is not None:
             raise NotImplementedError("GDP verify supports chain drafts (topk=1) only.")

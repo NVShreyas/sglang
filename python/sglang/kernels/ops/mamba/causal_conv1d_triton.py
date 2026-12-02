@@ -838,6 +838,62 @@ def causal_conv1d_fn(
 # When calculating token 3's convolution, it should conv to token 1 (parent) and token 0 (grand-parent)
 # When calculating token 2's convolution, it should conv to token 0 (parent)
 # This kernel is a fused kernel which will also produce retrieve_parent_token based on retrieve_next_token & retrieve_next_sibling
+@triton.jit
+def _gdp_glue(
+    b,
+    c,
+    slots_ptr,
+    stride_slots,
+    rows_ptr,
+    stride_rows,
+    g_a,
+    g_b,
+    g_bound,
+    g_ao,
+    g_bo,
+    g_ssm,
+    g_flat,
+    g_out,
+    T: tl.constexpr,
+    NH: tl.constexpr,
+    NB: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    SA: tl.constexpr,
+    SB: tl.constexpr,
+    ELEMS: tl.constexpr,
+    SSM_S: tl.constexpr,
+    FLAT_S: tl.constexpr,
+    OUT_ELEMS: tl.constexpr,
+    CH: tl.constexpr,
+    SEED: tl.constexpr = True,
+):
+    """GDP verify glue folded into the conv launch (SGLANG_NS_DECODE_BUNDLE): zero-fill of the
+    cake output rows, a-clamp + dense b copy (gates_prep), live-state seed copy (seed_state).
+    Same arithmetic as the standalone kernels in gdp_verify_fused.py."""
+    offs = c * CH + tl.arange(0, CH)
+    ob = g_out + b.to(tl.int64) * OUT_ELEMS
+    tl.store(ob + offs, tl.zeros([CH], g_out.dtype.element_ty), mask=offs < OUT_ELEMS)
+    if c == 0:
+        go = tl.arange(0, BLOCK_G)
+        bnd = tl.load(g_bound + go, mask=go < NH, other=0.0)
+        for t in tl.static_range(T):
+            row = (b * T + t).to(tl.int64)
+            a = tl.load(g_a + row * SA + go, mask=go < NH, other=0.0).to(tl.float32)
+            tl.store(
+                g_ao + row * NH + go, tl.minimum(a, bnd).to(tl.bfloat16), mask=go < NH
+            )
+            bb = tl.load(g_b + row * SB + go, mask=go < NB, other=0.0)
+            tl.store(g_bo + row * NB + go, bb, mask=go < NB)
+    slot = tl.load(slots_ptr + b * stride_slots)
+    if (
+        SEED and slot >= 0
+    ):  # SEED off (SGLANG_NS_GDP_VERIFY_KERNEL=2): cake reads the live pool slot directly
+        srow = tl.load(rows_ptr + b * stride_rows).to(tl.int64) * T
+        m = offs < ELEMS
+        v = tl.load(g_ssm + slot.to(tl.int64) * SSM_S + offs, mask=m)
+        tl.store(g_flat + srow * FLAT_S + offs, v, mask=m)
+
+
 @triton.jit()
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
@@ -901,6 +957,31 @@ def _causal_conv1d_update_kernel(
     USE_GDC: tl.constexpr = False,
     DEDUP_CONV_WINDOW: tl.constexpr = False,
     NP2_WINDOW_COLS: tl.constexpr = 1,
+    ok_ptr=None,  # SPLIT_OUT: key section, dense (batch, seqlen, SPLIT_VK - SPLIT_V)
+    oq_ptr=None,  # SPLIT_OUT: query section, dense (batch, seqlen, dim - SPLIT_VK)
+    SPLIT_OUT: tl.constexpr = False,
+    SPLIT_V: tl.constexpr = 0,
+    SPLIT_VK: tl.constexpr = 0,
+    g_a=None,
+    g_b=None,
+    g_bound=None,
+    g_ao=None,
+    g_bo=None,
+    g_ssm=None,
+    g_flat=None,
+    g_out=None,
+    GLUE: tl.constexpr = False,
+    GLUE_START: tl.constexpr = 0,
+    G_NH: tl.constexpr = 0,
+    G_NB: tl.constexpr = 0,
+    G_BLOCK: tl.constexpr = 1,
+    G_SA: tl.constexpr = 0,
+    G_SB: tl.constexpr = 0,
+    G_ELEMS: tl.constexpr = 0,
+    G_SSM_S: tl.constexpr = 0,
+    G_FLAT_S: tl.constexpr = 0,
+    G_OUT_ELEMS: tl.constexpr = 0,
+    G_SEED: tl.constexpr = True,
 ):
     # ruff: noqa: E501
     if USE_GDC:
@@ -910,6 +991,37 @@ def _causal_conv1d_update_kernel(
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
         return
+    if GLUE:
+        if tl.program_id(1) >= GLUE_START:
+            _gdp_glue(
+                idx_seq,
+                tl.program_id(1) - GLUE_START,
+                conv_state_indices_ptr,
+                stride_state_indices,
+                intermediate_state_indices_ptr,
+                stride_intermediate_state_indices,
+                g_a,
+                g_b,
+                g_bound,
+                g_ao,
+                g_bo,
+                g_ssm,
+                g_flat,
+                g_out,
+                seqlen,
+                G_NH,
+                G_NB,
+                G_BLOCK,
+                G_SA,
+                G_SB,
+                G_ELEMS,
+                G_SSM_S,
+                G_FLAT_S,
+                G_OUT_ELEMS,
+                4096,
+                G_SEED,
+            )
+            return
 
     # [BLOCK_N,] elements along the feature-dimension (channel)
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1262,14 +1374,34 @@ def _causal_conv1d_update_kernel(
         mask_1d = (idx_token < seqlen) & (
             idx_feats < dim
         )  # token-index  # feature-index
-        o_ptrs = (
-            o_ptr
-            + (idx_seq) * stride_o_seq
-            + idx_token * stride_o_token
-            + (idx_feats * stride_o_dim)
-        )
+        if SPLIT_OUT:
+            # Three dense token-major outputs (value | key | query channels): the
+            # layout the GDP kernels read, so no repack copies follow the conv.
+            row = (idx_seq * seqlen + idx_token).to(tl.int64)
+            tl.store(
+                o_ptr + row * SPLIT_V + idx_feats,
+                acc,
+                mask=mask_1d & (idx_feats < SPLIT_V),
+            )
+            tl.store(
+                ok_ptr + row * (SPLIT_VK - SPLIT_V) + (idx_feats - SPLIT_V),
+                acc,
+                mask=mask_1d & (idx_feats >= SPLIT_V) & (idx_feats < SPLIT_VK),
+            )
+            tl.store(
+                oq_ptr + row * (dim - SPLIT_VK) + (idx_feats - SPLIT_VK),
+                acc,
+                mask=mask_1d & (idx_feats >= SPLIT_VK),
+            )
+        else:
+            o_ptrs = (
+                o_ptr
+                + (idx_seq) * stride_o_seq
+                + idx_token * stride_o_token
+                + (idx_feats * stride_o_dim)
+            )
 
-        tl.store(o_ptrs, acc, mask=mask_1d)
+            tl.store(o_ptrs, acc, mask=mask_1d)
 
         # fuse: store calculated retrieve_parent_token to tensor
         if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
@@ -1299,8 +1431,16 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    split_out=None,
+    glue=None,
 ):
     """
+    glue: optional dict (SGLANG_NS_DECODE_BUNDLE) with tensors a, b, bound, ao, bo, ssm, flat,
+        out; folds the GDP verify glue (gates_prep, seed_state, zero-fill of out) into this
+        launch as extra programs on grid axis 1. Needs split_out and continuous batching.
+    split_out: optional (out_v, out_k, out_q) dense token-major buffers. The result is
+        then written to them split at channels (out_v.shape[-1], out_v + out_k) instead
+        of to a returned tensor, and x may be any strided (batch, dim, seqlen) view.
     x: (batch, dim) or (batch, dim, seqlen)
         [shape=2: single token prediction]
         [shape=3: single or multiple tokens prediction]
@@ -1361,12 +1501,15 @@ def causal_conv1d_update(
         assert cache_seqlens is None  # not needed for vLLM - circular buffer
 
     # adopt the strategy in vLLM that overwrite on 'x' directly, rather than creating a new tensor 'o'
-    out = torch.empty_like(x)
+    out = split_out[0] if split_out is not None else torch.empty_like(x)
     stride_w_dim, stride_w_width = weight.stride()
 
     stride_x_seq, stride_x_dim, stride_x_token = x.stride()  # X (batch, dim, seqlen)
 
-    stride_o_seq, stride_o_dim, stride_o_token = out.stride()
+    if split_out is not None:
+        stride_o_seq = stride_o_dim = stride_o_token = 0
+    else:
+        stride_o_seq, stride_o_dim, stride_o_token = out.stride()
     stride_istate_seq, stride_istate_dim, stride_istate_token = conv_state.stride()
     stride_state_indices = (
         conv_state_indices.stride(0) if conv_state_indices is not None else 0
@@ -1383,10 +1526,43 @@ def causal_conv1d_update(
     np2_statelen = triton.next_power_of_2(state_len)
     np2_seqlen = triton.next_power_of_2(seqlen)
 
+    glue_kwargs = {}
+    glue_chunks = 0
+    if glue is not None:
+        assert split_out is not None and conv_state_indices is not None
+        g = glue
+        assert g["ssm"][0].is_contiguous() and g["flat"][0].is_contiguous()
+        elems = g["ssm"][0].numel()
+        seed = g.get("seed", True)
+        glue_chunks = triton.cdiv(elems if seed else g["out"][0].numel(), 4096)
+        assert triton.cdiv(g["out"][0].numel(), 4096) <= glue_chunks
+        glue_kwargs = dict(
+            g_a=g["a"],
+            g_b=g["b"],
+            g_bound=g["bound"],
+            g_ao=g["ao"],
+            g_bo=g["bo"],
+            g_ssm=g["ssm"],
+            g_flat=g["flat"],
+            g_out=g["out"],
+            GLUE=True,
+            GLUE_START=triton.cdiv(dim, 256),
+            G_NH=g["a"].shape[1],
+            G_NB=g["b"].shape[1],
+            G_BLOCK=triton.next_power_of_2(max(g["a"].shape[1], g["b"].shape[1])),
+            G_SA=g["a"].stride(0),
+            G_SB=g["b"].stride(0),
+            G_ELEMS=elems,
+            G_SSM_S=g["ssm"].stride(0),
+            G_FLAT_S=g["flat"].stride(0),
+            G_OUT_ELEMS=g["out"][0].numel(),
+            G_SEED=seed,
+        )
+
     def grid(META):
         return (
             batch,
-            triton.cdiv(dim, META["BLOCK_N"]),
+            triton.cdiv(dim, META["BLOCK_N"]) + glue_chunks,
         )
 
     # prepare intermediate buffer strides if provided
@@ -1505,8 +1681,20 @@ def causal_conv1d_update(
         NP2_WINDOW_COLS=(
             triton.next_power_of_2(seqlen + width - 2) if dedup_conv_window else 1
         ),
+        ok_ptr=split_out[1] if split_out is not None else None,
+        oq_ptr=split_out[2] if split_out is not None else None,
+        SPLIT_OUT=split_out is not None,
+        SPLIT_V=split_out[0].shape[-1] if split_out is not None else 0,
+        SPLIT_VK=(
+            split_out[0].shape[-1] + split_out[1].shape[-1]
+            if split_out is not None
+            else 0
+        ),
+        **glue_kwargs,
         **pdl_kwargs,
     )
+    if split_out is not None:
+        return None
     if unsqueeze:
         out = out.squeeze(-1)
     return out

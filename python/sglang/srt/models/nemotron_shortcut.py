@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from array import array
 from collections.abc import Iterable
 from typing import List, Optional
@@ -39,6 +40,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.layers.attention.linear import gdp_verify_fused as _gv
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -75,6 +77,13 @@ logger = logging.getLogger(__name__)
 
 # Fused wide-residual / router / relu2 glue kernels (SGLANG_NS_FUSE_GLUE=1, default off).
 _FUSE = _fz.FUSE_GLUE
+# Fused GDP target-verify glue (SGLANG_NS_FUSE_GDP_VERIFY=1, needs the fused glue; default off).
+_FUSE_GDP_VERIFY = _gv.FUSE_GDP_VERIFY and _FUSE
+# SGLANG_NS_DECODE_BUNDLE=1 (needs SGLANG_NS_FUSE_GLUE=1, default off): each layer's closing
+# wide_step write runs in the same launch as the next layer's reads, and the GDP verify glue is
+# folded into the conv launch (see gdp_verify_fused.py).
+_DECODE_BUNDLE = os.environ.get("SGLANG_NS_DECODE_BUNDLE", "0") == "1" and _FUSE
+_BUNDLE_MAX_ROWS = 1024  # decode / verify sized steps only; larger (prefill) steps keep the unbundled loop
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: Optional[float]) -> torch.Tensor:
@@ -256,6 +265,8 @@ class NemotronShortcutGDPMixer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("in_proj", prefix),
         )
+        # Verify consumes in_proj's padded-N output through strided views (no slice copy).
+        self.in_proj._ns_view_out = _FUSE_GDP_VERIFY
         self.conv1d = _Conv1dWeight(self.conv_dim, config.gdp_conv_kernel)
         # FP32 so FlashInfer's decode kernel reads them in place.
         self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
@@ -294,6 +305,21 @@ class NemotronShortcutGDPMixer(nn.Module):
     ) -> torch.Tensor:
         projected, _ = self.in_proj(hidden_states)
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
+        if (
+            _FUSE_GDP_VERIFY
+            and self.g_clamp_value is not None
+            and a.dtype == torch.bfloat16
+            and a.stride(-1) == 1
+            and b.stride(-1) == 1
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            # Verify glue fused (gdp_verify_fused.py): strided q/k/v/z consumed in place.
+            gates = _gv.gates_defer if _gv.DECODE_BUNDLE else _gv.gates_prep
+            a, b = gates(a, b, self._decay_bound())
+            core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
+            core = core.reshape(-1, self.value_dim)
+            out, _ = self.out_proj(self.norm(core, z))
+            return out
         if self.g_clamp_value is not None:
             a = self._clamp_decay_input(a)
         core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
@@ -302,17 +328,20 @@ class NemotronShortcutGDPMixer(nn.Module):
         out, _ = self.out_proj(core)
         return out
 
+    def _decay_bound(self) -> torch.Tensor:
+        b = self.__dict__.get("_fz_bound")
+        if b is None:
+            b = self.__dict__["_fz_bound"] = _fz.decay_bound(
+                self.A_log.data, self.dt_bias.data, self.g_clamp_value
+            )
+        return b
+
     def _clamp_decay_input(self, a: torch.Tensor) -> torch.Tensor:
         """g.clamp_min(-c) applied through a: the kernels form
         g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
         a <= log(expm1(c * exp(-A_log))) - dt_bias."""
         if _FUSE and a.dtype == torch.bfloat16 and a.stride(-1) == 1:
-            b = self.__dict__.get("_fz_bound")
-            if b is None:
-                b = self.__dict__["_fz_bound"] = _fz.decay_bound(
-                    self.A_log.data, self.dt_bias.data, self.g_clamp_value
-                )
-            return _fz.clamp_decay_fused(a, b)
+            return _fz.clamp_decay_fused(a, self._decay_bound())
         bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
         upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
         return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
@@ -680,14 +709,22 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
             else:
                 self.self_attn = mixer
 
-    def _forward_fused(self, streams, forward_batch):
+    def bundle_ok(self, streams):
+        return streams.dtype == torch.float32 and streams.is_contiguous()
+
+    def first_reads(self):
         rc = self.residual_connection
         ln = self.input_layernorm
-        _, (branch_input,) = _fz.wide_step(
-            streams,
-            eps=ln.variance_epsilon,
-            reads=[(rc.fused_read_coeff(), ln.weight.data)],
-        )
+        return ln.variance_epsilon, [(rc.fused_read_coeff(), ln.weight.data)]
+
+    def _forward_fused(self, streams, forward_batch, pre_reads=None, defer_write=False):
+        rc = self.residual_connection
+        ln = self.input_layernorm
+        if pre_reads is None:
+            eps, reads = self.first_reads()
+            _, (branch_input,) = _fz.wide_step(streams, eps=eps, reads=reads)
+        else:
+            (branch_input,) = pre_reads
         if self.is_mlp:
             update = self.mlp(branch_input)
         elif self.uses_gdp:
@@ -696,6 +733,8 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
             update = self.self_attn(branch_input, forward_batch)
         gamma, wgt = rc.fused_write_coeffs()
         write = (update.to(torch.bfloat16).contiguous(), None, gamma, wgt)
+        if defer_write:
+            return streams, write
         streams, _ = _fz.wide_step(streams, eps=ln.variance_epsilon, write=write)
         return streams
 
@@ -763,22 +802,35 @@ class ShortcutMoELayer(nn.Module):
         else:
             self.self_attn = mixer
 
-    def _forward_fused(self, streams, forward_batch):
-        eps = self.input_layernorm.variance_epsilon
-        _, (routed_input, mixer_input) = _fz.wide_step(
-            streams,
-            eps=eps,
-            reads=[
-                (
-                    self.shortcut_read.fused_coeff(),
-                    self.shortcut_input_layernorm.weight.data,
-                ),
-                (
-                    self.mixer_residual_connection.fused_read_coeff(),
-                    self.input_layernorm.weight.data,
-                ),
-            ],
+    def bundle_ok(self, streams):
+        return (
+            self.shortcut_read is not None
+            and self.shortcut_post_norm is None
+            and streams.dtype == torch.float32
+            and streams.is_contiguous()
         )
+
+    def first_reads(self):
+        return self.input_layernorm.variance_epsilon, [
+            (
+                self.shortcut_read.fused_coeff(),
+                self.shortcut_input_layernorm.weight.data,
+            ),
+            (
+                self.mixer_residual_connection.fused_read_coeff(),
+                self.input_layernorm.weight.data,
+            ),
+        ]
+
+    def _forward_fused(self, streams, forward_batch, pre_reads=None, defer_write=False):
+        eps = self.input_layernorm.variance_epsilon
+        if pre_reads is None:
+            _, reads = self.first_reads()
+            _, (routed_input, mixer_input) = _fz.wide_step(
+                streams, eps=eps, reads=reads
+            )
+        else:
+            routed_input, mixer_input = pre_reads
         mixer = self.mixer if self.uses_gdp else self.self_attn
         mixer_out = mixer(mixer_input, forward_batch).to(torch.bfloat16).contiguous()
         gamma, wgt = self.mixer_residual_connection.fused_write_coeffs()
@@ -801,6 +853,8 @@ class ShortcutMoELayer(nn.Module):
             gamma,
             wgt,
         )
+        if defer_write:
+            return streams, write
         streams, _ = _fz.wide_step(streams, eps=eps, write=write)
         return streams
 
@@ -912,6 +966,13 @@ class NemotronShortcutTextModel(nn.Module):
         streams = input_embeds.repeat(1, self.num_streams)
         if self.config.residual_in_fp32:
             streams = streams.float()
+        if (
+            _DECODE_BUNDLE
+            and streams.shape[0] <= _BUNDLE_MAX_ROWS
+            and streams.dtype == torch.float32
+            and streams.is_contiguous()
+        ):
+            return self._forward_bundled(streams, forward_batch)
         for layer in self.layers:
             streams = layer(streams, forward_batch)
         if _FUSE and streams.dtype == torch.float32 and streams.is_contiguous():
@@ -922,6 +983,41 @@ class NemotronShortcutTextModel(nn.Module):
             )
             return out
         return self.norm(self.residual_readout(streams))
+
+    def _forward_bundled(
+        self, streams: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Layer loop where a layer's closing wide_step write and the next layer's first
+        reads are one launch (the kernel keeps the written streams in registers; the stored
+        values and the read arithmetic are the same as store-then-reload, so the result is
+        bit-identical)."""
+        pend = None
+        pre = None
+        for layer in self.layers:
+            ok = hasattr(layer, "bundle_ok") and layer.bundle_ok(streams)
+            if ok and pend is not None:
+                eps, reads = layer.first_reads()
+                streams, pre = _fz.wide_step(streams, eps=eps, write=pend, reads=reads)
+                pend = None
+            elif pend is not None:
+                streams, _ = _fz.wide_step(
+                    streams, eps=self.norm.variance_epsilon, write=pend
+                )
+                pend = None
+            if ok:
+                streams, pend = layer._forward_fused(
+                    streams, forward_batch, pre_reads=pre, defer_write=True
+                )
+                pre = None
+            else:
+                streams = layer(streams, forward_batch)
+        _, (out,) = _fz.wide_step(
+            streams,
+            eps=self.norm.variance_epsilon,
+            write=pend,
+            reads=[(self.residual_readout.fused_coeff(), self.norm.weight.data)],
+        )
+        return out
 
 
 class NemotronShortcutModel(nn.Module):
