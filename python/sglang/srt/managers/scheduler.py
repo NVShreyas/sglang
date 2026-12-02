@@ -143,6 +143,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers import ns_coalesce
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -4779,6 +4780,15 @@ class Scheduler(
                 chunked_req=self.chunked_req,
             )
         )
+
+        if (
+            ns_coalesce.ENABLED
+            and self.chunked_req is None
+            and ns_coalesce.should_hold(
+                self.waiting_queue, self.tree_cache, running_bs, self.tp_cpu_group
+            )
+        ):
+            return None, running_batch
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
