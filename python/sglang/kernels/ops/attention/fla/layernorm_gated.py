@@ -107,6 +107,13 @@ def rms_norm_ref(
     return out.to(dtype)
 
 
+from sglang.srt.models.nemotron_shortcut_quant import (  # noqa: E402
+    _zero_pad_rows as _ns_zero_pad,
+    nvfp4_quant_block as _ns_quant,
+    quant_shape as _ns_quant_shape,
+)
+
+
 @triton.jit
 def _layer_norm_fwd_1pass_kernel(
     X,  # pointer to the input
@@ -137,6 +144,14 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    GS=None,  # Gated-norm quant: NVFP4 act quant of the bf16 output, one row per program (ROWS_PER_BLOCK == 1)
+    Q4=None,
+    SF4=None,
+    PADM=0,
+    PCOLS: tl.constexpr = 0,
+    KTOT: tl.constexpr = 0,
+    NBPAD: tl.constexpr = 0,
+    QUANT4: tl.constexpr = False,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -237,12 +252,49 @@ def _layer_norm_fwd_1pass_kernel(
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(Q.dtype.element_ty)
         tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
         tl.store(S + tl.program_id(0), y_s)
+    elif QUANT4:
+        yb = y.to(Y.dtype.element_ty).to(tl.float32)  # the bf16 the stock kernel stores, then the stock quant
+        xq = tl.reshape(yb, [BLOCK_N // 16, 16])
+        _ns_quant(xq, tl.load(GS), row_start, Q4, SF4, KTOT, KTOT // 16, BLOCK_N // 16, PCOLS, group * (BLOCK_N // 16))
+        if group == 0:
+            _ns_zero_pad(SF4, M, PADM, KTOT // 16, NBPAD, PCOLS)
     else:
         # Write output
         tl.store(Y_base, y, mask=mask)
 
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+def ns_gated_rmsnorm_fp4(x, weight, z, eps, group_size, gs):
+    """Stage 1: the gated group RMSNorm (norm_before_gate=False, swish) and the NVFP4 act quant of
+    its bf16 output in ONE launch; same tile/num_warps as `_layer_norm_fwd`, so the norm is bit-identical
+    and the fp4 bytes equal flashinfer's quant of it. Needs rows_per_block == 1 (M <= 2 * SMs: decode).
+    Returns (q [M, K/2] u8, sf [padM, pcols] u8) or None if not applicable."""
+    M, N = x.shape
+    if N % group_size or x.stride(-1) != 1 or z.stride(-1) != 1 or z.shape != (M, N) or group_size % 16:
+        return None
+    if calc_rows_per_block(M, x.device) != 1:
+        return None
+    ngroups = N // group_size
+    BLOCK_N = triton.next_power_of_2(group_size)
+    if BLOCK_N != group_size:
+        return None
+    padm, nb, pcols = _ns_quant_shape(M, N)
+    q = torch.empty(M, N // 2, dtype=torch.uint8, device=x.device)
+    sf = torch.empty(padm, pcols, dtype=torch.uint8, device=x.device)
+    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
+    num_warps = min(max(BLOCK_N // 256, 1), 8)
+    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    _layer_norm_fwd_1pass_kernel[(M, ngroups)](
+        x, x, weight, None, z, rstd, rstd, x.stride(0), x.stride(0), z.stride(0), 0, 0,
+        M, group_size, eps,
+        BLOCK_N=BLOCK_N, ROWS_PER_BLOCK=1, HAS_BIAS=False, HAS_Z=True, Z_IS_3D=False, Z_HEADS=1,
+        NORM_BEFORE_GATE=False, IS_RMS_NORM=True, num_warps=num_warps, ACTIVATION="swish",
+        GS=gs, Q4=q, SF4=sf, PADM=padm, PCOLS=pcols, KTOT=N, NBPAD=triton.next_power_of_2(nb), QUANT4=True,
+        **pdl_kwargs,
+    )
+    return q, sf
 
 
 @lru_cache

@@ -20,6 +20,7 @@ last update. The conv input row is packed Householder-major as
 
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import msgspec
@@ -31,14 +32,33 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.kernels.ops.mamba.gdn_prefill_track import gdn_track_conv_window
+from sglang.srt.layers.attention.linear.gdp_prefill_graph import (
+    GDPPrefillGraphMetadata,
+    gdp_track_conv_pre,
+)
+from sglang.srt.layers.attention.linear.gdp_verify_fused import (
+    FUSE_GDP_VERIFY,
+    verify_cake,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+)
+from sglang.srt.runtime_context import get_exec, mamba_cache_chunk_size
+from sglang.srt.utils.log_utils import rank0_log
+
+# SGLANG_NS_EXTGRAPH=1: GDP extend inside the breakable prefill graph (gdp_prefill_graph.py).
+_EXTGRAPH = os.environ.get("SGLANG_NS_EXTGRAPH", "0") == "1"
+# SGLANG_NS_GDP_GLUE=1: fewer torch glue launches in the GDP extend (gdp_extend_glue.py); the mixer then passes strided projections.
+_GDP_GLUE = os.environ.get("SGLANG_NS_GDP_GLUE", "0") == "1"
 
 
 def gdp_split_conv_output(
@@ -296,13 +316,26 @@ def build_gdp_track_plan(
     )
 
 
+class _ExtState:
+    """Per-pass host state the eager break reads when the captured graph replays."""
+
+    __slots__ = ("meta", "bs", "real", "plan", "cut", "idx32")
+
+    def __init__(self, meta, bs, real, plan, cut, idx32):
+        self.meta, self.bs, self.real, self.plan, self.cut, self.idx32 = meta, bs, real, plan, cut, idx32
+
+
 class GDPAttnBackend(MambaAttnBackendBase):
     """Attention backend for Nemotron Shortcut's Gated DeltaProduct layers."""
 
     needs_cpu_seq_lens: bool = False
+    # Set while a breakable prefill graph captures or replays a bucket (SGLANG_NS_EXTGRAPH).
+    prefill_graph_metadata: Optional[GDPPrefillGraphMetadata] = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
+        self.prefill_graph_max_seqs = min(self.req_to_token_pool.size, 32)
+        self._eg: Optional["_ExtState"] = None
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = text_config.gdp_num_householder
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
@@ -320,10 +353,201 @@ class GDPAttnBackend(MambaAttnBackendBase):
     ):
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self.track_plan = None
+        self._g2 = None
+
+    # ---- extend inside breakable prefill CUDA graphs (SGLANG_NS_EXTGRAPH) ----
+    def supports_prefill_graph_extend(self) -> bool:
+        mamba_cache = self.state_pool.mamba_cache
+        ok = (
+            _EXTGRAPH
+            and not self.is_draft_worker
+            and self.prefill_backend == "cudnn"
+            and all(conv.is_contiguous() for conv in mamba_cache.conv)
+            and mamba_cache.temporal.is_contiguous()
+        )
+        rank0_log(f"GDP extend inside breakable prefill CUDA graphs: {'on' if ok else 'off'}")
+        return ok
+
+    def prefill_graph_extend_active(self) -> bool:
+        return self.prefill_graph_metadata is not None
+
+    def init_prefill_graph_metadata(self, forward_batch: ForwardBatch) -> GDPPrefillGraphMetadata:
+        cache_indices = self._eg_cache_indices(forward_batch)
+        meta = GDPPrefillGraphMetadata.allocate(
+            num_tokens=forward_batch.positions.shape[0],
+            max_seqs_cap=self.prefill_graph_max_seqs,
+            track=get_exec().mamba.enable_mamba_extra_buffer,
+            cache_index_dtype=cache_indices.dtype,
+            device=self.device,
+        )
+        self._eg_fill(meta, forward_batch, cache_indices)
+        return meta
+
+    def refresh_prefill_graph_metadata(self, meta: GDPPrefillGraphMetadata, forward_batch: ForwardBatch) -> None:
+        self._eg_fill(meta, forward_batch, self._eg_cache_indices(forward_batch))
+
+    def _eg_cache_indices(self, forward_batch: ForwardBatch):
+        cache_indices = self._translate_mamba_indices(
+            self.req_to_token_pool.get_mamba_indices(forward_batch.req_pool_indices)
+        )
+        real_bs = forward_batch._original_batch_size
+        if real_bs is not None and real_bs < cache_indices.shape[0]:
+            cache_indices = cache_indices.clone()
+            cache_indices[real_bs:] = -1
+        return cache_indices
+
+    def _eg_fill(self, meta: GDPPrefillGraphMetadata, forward_batch: ForwardBatch, cache_indices: torch.Tensor) -> None:
+        if forward_batch.mamba_track_indices is not None:
+            forward_batch.mamba_track_indices = self._translate_mamba_indices(forward_batch.mamba_track_indices)
+        lens = list(forward_batch.extend_seq_lens_cpu)
+        bs = len(lens)
+        tracked, plan, cut = [], None, None
+        if forward_batch.mamba_track_mask is not None:
+            assert meta.track, "track batch replayed on a bucket captured without track tables"
+            if self._has_cpu_prefill_track_metadata(forward_batch):
+                mask = list(forward_batch.mamba_prefill_track_mask_cpu)
+                tsl = list(forward_batch.mamba_track_seqlens_cpu)
+                prefix = list(forward_batch.extend_prefix_lens_cpu)
+            else:
+                mask = forward_batch.mamba_track_mask[:bs].tolist()
+                tsl = forward_batch.mamba_track_seqlens[:bs].tolist()
+                prefix = forward_batch.extend_prefix_lens[:bs].tolist()
+            chunk = mamba_cache_chunk_size()
+            tracked = [(r, (tsl[r] - prefix[r]) // chunk * chunk) for r, m in enumerate(mask) if m]
+        meta.fill(
+            extend_seq_lens=lens,
+            cache_indices=cache_indices,
+            extend_prefix_lens=forward_batch.extend_prefix_lens,
+            tracked=tracked,
+            conv_len=self.conv_states_shape[-1],
+            track_dst=forward_batch.mamba_track_indices,
+        )
+        if tracked:
+            plan = build_gdp_track_plan(
+                track_rows=[r for r, _ in tracked],
+                track_seqlens=tsl,
+                extend_lens=lens,
+                prefix_lens=prefix,
+                chunk_size=chunk,
+                cache_indices=meta.cache_indices,
+                track_dst=forward_batch.mamba_track_indices,
+            )
+            if plan.first_tokens is not None and bs == 1:
+                cut = tracked[0][1]
+        self._eg = _ExtState(meta=meta, bs=bs, real=sum(lens), plan=plan, cut=cut, idx32=meta.cache_idx32[:bs])
+        self.prefill_graph_metadata = meta
+        self.forward_metadata = ForwardMetadata(
+            query_start_loc=meta.cu_seqlens,
+            mamba_cache_indices=meta.cache_indices,
+            mamba_track_indices=None
+            if forward_batch.mamba_track_indices is None
+            else meta.track_dst[: forward_batch.batch_size],
+        )
+
+    def _forward_extend_in_graph(self, layer, mixed_qkv, a, b, out_buf) -> torch.Tensor:
+        """Everything of forward_extend that does not depend on the real token count, on the
+        bucket's static tables; the FlashInfer call is one eager break (_gdp_prefill_break)."""
+        meta = self.prefill_graph_metadata
+        layer_cache = self.state_layer_cache(layer.layer_id)
+        conv_states = layer_cache.conv[0]
+        if meta.track:
+            gdp_track_conv_pre(conv_states, meta.pre_mode, meta.cache_indices, meta.track_dst)
+            gdn_track_conv_window(
+                conv_pool=conv_states,
+                x=mixed_qkv,
+                track_mode=meta.track_mode,
+                track_conv_start=meta.track_conv_start,
+                track_dst=meta.track_dst,
+                num_tokens=meta.num_logical_tokens,
+            )
+        mixed = causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1),
+            layer.conv_weights,
+            layer.bias,
+            activation=layer.activation,
+            conv_states=conv_states,
+            has_initial_state=meta.has_initial_state,
+            cache_indices=meta.cache_indices,
+            query_start_loc=meta.cu_seqlens,
+            seq_lens_cpu=None,
+            block_table=meta.conv_block_table,
+        ).transpose(0, 1)[: mixed_qkv.shape[0]]
+        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        alpha, beta = gdp_gates(
+            A_log=layer.A_log, dt_bias=layer.dt_bias, a=a, b=b, num_householder=self.num_householder
+        )
+        n = self.num_householder
+        key = key.reshape(-1, key.shape[2], key.shape[3])
+        value = value.reshape(-1, value.shape[2], value.shape[3])
+        if out_buf is None:
+            out = query.new_zeros(query.shape[0], value.shape[1], value.shape[2])
+        else:
+            out = out_buf.view(query.shape[0], value.shape[1], value.shape[2])
+            out.zero_()
+        self._gdp_prefill_break(query, key, value, alpha, beta, out, layer.layer_id)
+        return out.unsqueeze(0)
+
+    @eager_on_graph
+    def _gdp_prefill_break(self, query, key, value, alpha, beta, out, layer_id) -> None:
+        """The shape-dependent part of the extend, on the batch's real rows: SSM snapshot
+        copies and the FlashInfer GDP pass(es). Padded rows of ``out`` stay zero."""
+        st = self._eg
+        n = self.num_householder
+        real, bs, plan = st.real, st.bs, st.plan
+        ssm_states = self.state_layer_cache(layer_id).temporal
+        if plan is not None and plan.pre_src is not None:
+            ssm_states[plan.pre_dst] = ssm_states[plan.pre_src]
+        if plan is None or plan.first_tokens is None:
+            self._gdp_call(query[:real], key[: real * n], value[: real * n], alpha[:real], beta[: real * n],
+                           out[:real], ssm_states, st.idx32, st.meta.cu_seqlens[: bs + 1])
+        elif st.cut is not None:
+            cut = st.cut
+            self._gdp_call(query[:cut], key[: cut * n], value[: cut * n], alpha[:cut], beta[: cut * n],
+                           out[:cut], ssm_states, st.idx32, plan.first_cu_seqlens)
+            ssm_states[plan.split_dst] = ssm_states[plan.split_src]
+            self._gdp_call(query[cut:real], key[cut * n : real * n], value[cut * n : real * n], alpha[cut:real],
+                           beta[cut * n : real * n], out[cut:real], ssm_states, st.idx32, plan.second_cu_seqlens)
+        else:
+            res = self._prefill_split(
+                query[:real],
+                key[: real * n].view(real, n, *key.shape[1:]),
+                value[: real * n].view(real, n, *value.shape[1:]),
+                alpha[:real],
+                beta[: real * n],
+                ssm_states,
+                st.meta.cache_indices[:bs],
+                plan,
+            )
+            out[:real].copy_(res)
+        if plan is not None and plan.post_src is not None:
+            ssm_states[plan.post_dst] = ssm_states[plan.post_src]
+
+    def _gdp_call(self, q, k, v, alpha, beta, out, ssm_states, state_idx, cu_seqlens) -> None:
+        from flashinfer import chunk_gated_delta_product
+
+        chunk_gated_delta_product(
+            q=q,
+            k=k,
+            v=v,
+            g=alpha,
+            beta=beta,
+            num_householder=self.num_householder,
+            initial_state=ssm_states,
+            output_final_state=True,
+            output_state=ssm_states,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            state_indices=state_idx,
+            backend=self.prefill_backend,
+            output=out,
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        # An eager forward never runs on a graph bucket's tables.
+        self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
         self.track_plan = None
+        self._g2 = None
         metadata = self.forward_metadata
         mode = forward_batch.forward_mode
         if (
@@ -410,6 +634,16 @@ class GDPAttnBackend(MambaAttnBackendBase):
             return self._forward_target_verify(
                 layer, forward_batch, mixed_qkv, a, b
             ).unsqueeze(0)
+        if self.prefill_graph_metadata is not None:
+            if _GDP_GLUE:
+                from sglang.srt.layers.attention.linear.gdp_extend_glue import forward_extend_in_graph
+
+                return forward_extend_in_graph(self, layer, mixed_qkv, a, b, kwargs.get("linear_attn_output"))
+            return self._forward_extend_in_graph(
+                layer, mixed_qkv, a, b, kwargs.get("linear_attn_output")
+            )
+        if _GDP_GLUE:
+            mixed_qkv = mixed_qkv.contiguous()  # the mixer passes the strided projection; eager paths keep the stock layout
         metadata = self.forward_metadata
         plan = self.track_plan
         layer_cache = self.state_layer_cache(layer.layer_id)
@@ -468,6 +702,8 @@ class GDPAttnBackend(MambaAttnBackendBase):
         return out.unsqueeze(0)
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        if FUSE_GDP_VERIFY and mixed_qkv.stride(-1) == 1 and a.is_contiguous() and b.is_contiguous():
+            return verify_cake(self, layer, forward_batch, mixed_qkv, a, b)
         metadata = self.forward_metadata
         if metadata.retrieve_parent_token is not None:
             raise NotImplementedError("GDP verify supports chain drafts (topk=1) only.")

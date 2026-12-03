@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
@@ -65,6 +66,8 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 
+from sglang.srt.mem_cache import ns_host_state  # noqa: E402
+
 def branching_checkpoint_depth(
     full_kv_hit_length: int, mamba_boundary_len: int, checkpoint_grid: int
 ) -> Optional[int]:
@@ -116,6 +119,11 @@ class MambaComponent(TreeComponent):
         )
 
         self.host_only_checkpoint = host_only_mamba_checkpoint()
+        # ns keepfresh2: a match/touch also bumps a host-only checkpoint in the host LRU.
+        self.keepfresh_hostlru = (
+            self.host_only_checkpoint
+            and os.environ.get("SGLANG_NS_KEEPFRESH_HOSTLRU", "0") == "1"
+        )
         # HiCache state
         self._mamba_pool_host = None  # set to host mamba pool when HiCache enabled
 
@@ -176,6 +184,10 @@ class MambaComponent(TreeComponent):
                 if node.component_data[ct].value is not None:
                     self.tree_core.lru_lists[ct].reset_node_mru(node)
                     self._cost_mark_used(node)
+                elif self.keepfresh_hostlru and node.component_data[ct].host_value is not None:
+                    host_lru = self.tree_core.host_lru_lists[ct]
+                    if host_lru.in_list(node):
+                        host_lru.reset_node_mru(node)
             case LRURefreshPhase.INSERT_END:
                 return
             case _:
@@ -1025,6 +1037,10 @@ class MambaComponent(TreeComponent):
                 if checkpoint is None:
                     return 0
                 cache_len, keep_idx = checkpoint
+                if cache_len > len(req.origin_input_ids):
+                    # state on the generated path: no replayed next turn can resume from it
+                    if ns_host_state.NO_DECODE_STATES:
+                        return 0
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
                 active_value = (

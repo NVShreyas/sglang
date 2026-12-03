@@ -178,6 +178,24 @@ def get_moe_configs(
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def _ns_draft_configs(E: int, N: int, dtype: Optional[str]):
+    """Draft MoE configs (flag SGLANG_NS_DRAFT_MOE_CONFIGS=1): tuned bf16 draft-MoE configs for E=512, N=1792 (Nemotron Shortcut MTP, TP4)."""
+    if (E, N) != (512, 1792) or dtype:
+        return None
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs", "ns_draft_E512_N1792.json")
+    if not os.path.exists(path):
+        return None
+    logger.warning("NS_DRAFT_MOE_CONFIGS: using tuned draft-MoE config table %s", path)
+    with open(path) as f:
+        table = {int(k): v for k, v in json.load(f).items()}
+    if os.environ.get("SGLANG_NS_EXT_DRAFT_MOE") == "1":
+        # extend-sized draft MoE (M = chunk tokens, 512..16384): the decode table's nearest key (256, BLOCK_SIZE_M 16) is 1.5-3x slower there
+        with open(os.path.join(os.path.dirname(path), "ns_ext_E512_N1792.json")) as f:
+            table.update({int(k): v for k, v in json.load(f).items()})
+    return table
+
+
 def get_default_config(
     M: int,
     E: int,
@@ -303,6 +321,8 @@ def try_get_optimal_moe_config(
             per_channel_quant=per_channel_quant,
             down_moe=False,
         )
+        if configs is None and os.environ.get("SGLANG_NS_DRAFT_MOE_CONFIGS") == "1":
+            configs = _ns_draft_configs(E, N, dtype)
 
         if configs:
             # If an optimal configuration map has been found, look up the

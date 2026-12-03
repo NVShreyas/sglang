@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import threading
 import time
 import zlib
@@ -183,6 +184,13 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
     TREE_STATE: MambaComponent,
 }
 
+
+# SGLANG_NS_HOSTFLOOR=1: sync HiCache ready counts every N ticks (SGLANG_NS_HICACHE_SYNC_EVERY, default 4).
+_HICACHE_SYNC_EVERY = (
+    int(os.environ.get("SGLANG_NS_HICACHE_SYNC_EVERY", "4"))
+    if os.environ.get("SGLANG_NS_HOSTFLOOR", "0") == "1"
+    else 1
+)
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
@@ -4772,12 +4780,25 @@ class UnifiedRadixCache(BasePrefixCache):
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
 
-        (
-            write_finish_count,
-            load_finish_count,
-            storage_queue_sizes,
-            extra_pool_names,
-        ) = self._sync_hicache_ready_counts()
+        # SGLANG_NS_HOSTFLOOR=1: reduce the ready counts every N-th tick only. Every rank
+        # counts the same ticks (the sync is a collective already), so they skip together;
+        # acks just retire up to N-1 ticks later (they only release locks / host slots).
+        self._hicache_tick = getattr(self, "_hicache_tick", 0) + 1
+        if (
+            _HICACHE_SYNC_EVERY > 1
+            and not self.enable_storage
+            and self._hicache_tick % _HICACHE_SYNC_EVERY
+        ):
+            write_finish_count = load_finish_count = 0
+            storage_queue_sizes = ()
+            extra_pool_names = ()
+        else:
+            (
+                write_finish_count,
+                load_finish_count,
+                storage_queue_sizes,
+                extra_pool_names,
+            ) = self._sync_hicache_ready_counts()
         self.writing_check(finish_count=write_finish_count)
         self.loading_check(finish_count=load_finish_count)
 

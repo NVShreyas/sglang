@@ -71,6 +71,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
+from sglang.srt.mem_cache import ns_state
 from sglang.srt.mem_cache.allocation import (
     alloc_for_decode,
     alloc_for_extend,
@@ -357,14 +358,14 @@ def _compute_chunked_req_next_prompt_token(
 
 
 def prefill_checkpoint_boundary(
-    prefix_len: int, extend_len: int, checkpoint_grid: int
+    prefix_len: int, extend_len: int, checkpoint_grid: int, backoff: int = 0
 ) -> Optional[int]:
     """Depth a prefill extend checkpoints at without DCP: the last whole
     ``checkpoint_grid`` multiple past the prefix; None (no checkpoint, so no
-    window row retires behind one) for an extend shorter than the grid."""
-    if extend_len < checkpoint_grid:
-        return None
-    return prefix_len + extend_len // checkpoint_grid * checkpoint_grid
+    window row retires behind one) for an extend shorter than the grid.
+    ``backoff`` (SGLANG_NS_STATE_END_BACKOFF, prompt-end chunk only) keeps the
+    checkpoint that many tokens behind the extend end."""
+    return ns_state.checkpoint_boundary(prefix_len, extend_len, checkpoint_grid, backoff)
 
 
 def branch_checkpoint(
@@ -376,14 +377,13 @@ def branch_checkpoint(
     """The branch depth (`branching_checkpoint_depth`) an extend tracks instead
     of its own checkpoint, when it lies inside the extend before ``track_seqlen``
     on the state-chunk grid past the prefix; else None."""
-    if branching_seqlen is None:
-        return None
-    if (
-        prefix_len < branching_seqlen < track_seqlen
-        and (branching_seqlen - prefix_len) % cache_chunk_size == 0
-    ):
-        return branching_seqlen
-    return None
+    return ns_state.branch_depth(
+        prefix_len,
+        branching_seqlen,
+        track_seqlen,
+        cache_chunk_size,
+        ns_state.BRANCH_MIN,
+    )
 
 
 @dataclasses.dataclass
@@ -1165,7 +1165,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # checkpoint grid. Without DCP, keep tracking snapshots relative to
             # that request prefix so later chunks can continue donating states.
             boundary = prefill_checkpoint_boundary(
-                prefix_len, req.extend_len, checkpoint_grid
+                prefix_len,
+                req.extend_len,
+                checkpoint_grid,
+                ns_state.END_BACKOFF
+                if seq_end >= len(req.origin_input_ids)
+                else 0,
             )
             mask = boundary is not None
             mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary

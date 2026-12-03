@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
 
@@ -40,7 +41,11 @@ class NewTokenRatioTracker:
     @staticmethod
     def estimate_new_token_ratio_after_retract(reqs: Sequence[Req]) -> float:
         total_decoded_tokens = sum(len(r.output_ids) for r in reqs)
-        total_max_new_tokens = sum(r.sampling_params.max_new_tokens for r in reqs)
+        if os.environ.get("SGLANG_NS_ADMIT_LENBLIND", "0") == "1":
+            # Length-blind: the same constant per request as the admission reserve.
+            total_max_new_tokens = len(reqs) * int(os.environ.get("SGLANG_NS_ADMIT_R", "4096"))
+        else:
+            total_max_new_tokens = sum(r.sampling_params.max_new_tokens for r in reqs)
 
         new_estimate_ratio = (
             total_decoded_tokens + envs.SGLANG_RETRACT_DECODE_STEPS.get() * len(reqs)

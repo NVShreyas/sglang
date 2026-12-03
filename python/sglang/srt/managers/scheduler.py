@@ -143,6 +143,8 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers import ns_coalesce
+from sglang.srt.managers import ns_keepfresh
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -4865,6 +4867,13 @@ class Scheduler(
             )
         )
 
+        if (
+            ns_coalesce.ENABLED
+            and self.chunked_req is None
+            and ns_coalesce.should_hold(self.waiting_queue, self.tree_cache, running_bs, self.attn_tp_cpu_group)
+        ):
+            return None, running_batch
+
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
@@ -5359,6 +5368,12 @@ class Scheduler(
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
+        if ns_keepfresh.ENABLED and self.forward_ct % ns_keepfresh.SCAN == 0:
+            ns_keepfresh.step(
+                self.running_batch.reqs,
+                self.forward_ct,
+                lambda r: ns_keepfresh.touch_prompt_path(r, self.tree_cache),
+            )
         batch.launch_ts = time.monotonic()
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False

@@ -75,6 +75,14 @@ def _get_allocator_type() -> str:
     return get_allocator_type()
 
 
+def _kv_allocator_type(use_mla: bool) -> str:
+    from sglang.srt.mem_cache import ns_host_share
+
+    if ns_host_share.enabled() and not use_mla:
+        return ns_host_share.ALLOCATOR_TYPE
+    return _get_allocator_type()
+
+
 def _evict_swa_for_device_alloc(cache: UnifiedRadixCache, required_size: int) -> None:
     """Make room for a host load of ``required_size`` rows of the target
     window: a demand of the target alone, whose shortfall the cache measures
@@ -207,13 +215,20 @@ def build_kv_host_pool(
         )
         kwargs["dcp_size"] = parallel.attn_dcp_size
         kwargs["dcp_rank"] = parallel.attn_dcp_rank
+    dcp_shard = getattr(kv_pool, "dcp_shard", None)
+    if dcp_shard is not None and not use_mla:
+        # SGLANG_NS_DCP: this rank's device K/V holds only the pages it owns; the host side stays whole and shared.
+        from sglang.srt.mem_cache.pool_host.ns_dcp_host import make_sharded_kv_host_cls
+
+        kv_host_pool_cls = make_sharded_kv_host_cls(kv_host_pool_cls)
+        kwargs["shard"] = dcp_shard
     host_pool = kv_host_pool_cls(
         host_input,
         get_memory().hicache_ratio,
         get_memory().hicache_size if host_size is None else host_size,
         page_size,
         get_memory().hicache_mem_layout,
-        allocator_type=_get_allocator_type(),
+        allocator_type=_kv_allocator_type(use_mla),
         pool_label=pool_label,
         **kwargs,
     )
@@ -1284,7 +1299,7 @@ def build_hybrid_mamba_stack(
         )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
-        kv_bytes = sum(kv_pool.get_kv_size_bytes())
+        kv_bytes = kv_pool.host_capacity_bytes or sum(kv_pool.get_kv_size_bytes())
         kv_host_size *= kv_bytes / (kv_bytes + index_bytes)
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,
@@ -1649,10 +1664,22 @@ def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
     )
 
 
+def _ns_fp8_index_rows(info) -> bool:
+    """SGLANG_NS_IDX_FP8: the sharded fp8 index pages (one 8448 B row per 64-key page, this rank's pages only) are a QSA-style page-row
+    mirror owned by ShardedKeyRowsPoolHost, not a DSA indexer (which would index the per-rank buffer by global page)."""
+    from sglang.srt.layers.attention.ns_idx_fp8 import NS_IDX_FP8
+
+    return NS_IDX_FP8 and info.key_layout is IndexKeyLayout.PAGED_FP8_KEYS_WITH_SCALES
+
+
 def _build_sidecar_host_pool(
     *, config: HostPoolConfig, root: Any, root_host_pool: Any
 ) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
-    if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
+    if (
+        config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS
+        or _ns_fp8_index_rows(config.buffer_info)
+        or config.pool_name is PoolName.INDEXER_SCALE
+    ):
         return _build_qsa_indexer_host_pool(
             config=config, root_host_pool=root_host_pool
         )
@@ -1688,12 +1715,15 @@ def _build_qsa_indexer_host_pool(
     *, config: HostPoolConfig, root_host_pool: Any
 ) -> QSAIndexerPoolHost:
     info = config.buffer_info
-    # Compressed rows span several tokens, so the host moves whole KV pages
-    # and indexes buffers by device layer.
-    if (
-        info.compress_ratio == 1
-        or info.page_size != root_host_pool.page_size
-        or any(host != device for device, host in config.device_to_host_layer.items())
+    # Compressed rows span several tokens (SDSA's ratio 1 is one key per token),
+    # so the host moves whole KV pages and indexes buffers by device layer.
+    from sglang.srt.mem_cache.sdsa_kv_pool import idx_bf16_layers
+
+    # A mixed fp8/bf16 SDSA index pool splits the layers over two sidecars, so each holds a subset: the sharded host maps
+    # device layer -> its buffer row itself (ShardedKeyRowsPoolHost.dev2host).
+    subset_ok = bool(idx_bf16_layers())
+    if info.page_size != root_host_pool.page_size or (
+        not subset_ok and any(host != device for device, host in config.device_to_host_layer.items())
     ):
         raise ValueError(
             f"{config.pool_name}: QSA indexer host requires compressed keys on "
@@ -1701,13 +1731,35 @@ def _build_qsa_indexer_host_pool(
             f"compress_ratio={info.compress_ratio}, page_size={info.page_size}, "
             f"device_to_host_layer={config.device_to_host_layer}"
         )
+    from sglang.srt.mem_cache.sdsa_kv_pool import idx_store_world
+
+    if info.compress_ratio == 1 and idx_store_world() > 1:
+        # Sharded index-key storage (SGLANG_NS_IDX_SHARD_STORE): this rank's device buffer holds only its pages.
+        from sglang.srt.distributed.parallel_state import get_attn_tp_group
+        from sglang.srt.mem_cache.pool_host.ns_idx_shard_host import ShardedKeyRowsPoolHost
+
+        grp = get_attn_tp_group()
+        return ShardedKeyRowsPoolHost(
+            info,
+            shard=(grp.rank_in_group, grp.world_size),
+            dev2host=dict(config.device_to_host_layer),
+            num_host_pages=root_host_pool.page_num,
+            layout=root_host_pool.layout,
+            device=root_host_pool.device,
+            pin_memory=root_host_pool.pin_memory,
+            allocator_type=(
+                "ns_share" if getattr(root_host_pool, "ns_share", False) else _get_allocator_type()
+            ),
+        )
     return QSAIndexerPoolHost(
         info,
         num_host_pages=root_host_pool.page_num,
         layout=root_host_pool.layout,
         device=root_host_pool.device,
         pin_memory=root_host_pool.pin_memory,
-        allocator_type=_get_allocator_type(),
+        allocator_type=(
+            "ns_share" if getattr(root_host_pool, "ns_share", False) else _get_allocator_type()
+        ),
     )
 
 
@@ -1716,7 +1768,7 @@ def _kv_budget_index_bytes(config: HostPoolGroupConfig) -> int:
     return sum(
         buffer.nbytes
         for sidecar in config.sidecars
-        if sidecar.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS
+        if sidecar.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS or _ns_fp8_index_rows(sidecar.buffer_info)
         for buffer in sidecar.buffer_info.buffers
     )
 
