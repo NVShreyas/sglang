@@ -20,6 +20,8 @@ contract (a name is ``None`` where the platform has no kernel).
 from __future__ import annotations
 
 import inspect
+import logging
+import os
 from typing import Optional, Union
 
 import torch
@@ -64,6 +66,63 @@ def renorm_deterministic() -> bool:
     return parallel.tp_size > 1
 
 
+# SGLANG_NS_FAST_TOPP=1: deterministic AIR top-p with a split (multi-CTA) apply stage.
+# Same radix threshold search and kept set as flashinfer's deterministic top-p; only the
+# final normalizer sum is reordered (fixed order, so it stays deterministic across ranks;
+# <= ~4e-7 relative on the values). Needs the patched air_top_p.cuh (in ns_airtopp/) and is built
+# as its own JIT module, so the AOT flashinfer sampling module is untouched when off.
+_FAST_TOPP = os.environ.get("SGLANG_NS_FAST_TOPP", "0") == "1"
+_fast_mod = None
+
+
+def _fast_topp_module():
+    global _fast_mod, _FAST_TOPP
+    if _fast_mod is None and _FAST_TOPP:
+        try:
+            os.environ["FLASHINFER_AIR_TOP_P_FAST"] = "1"
+            from pathlib import Path
+
+            from flashinfer.jit import env as jit_env
+            from flashinfer.jit.core import gen_jit_spec
+
+            here = Path(__file__).parent / "ns_airtopp"  # patched renorm + air_top_p
+            _fast_mod = gen_jit_spec(
+                "sampling_airfast",
+                [
+                    jit_env.FLASHINFER_CSRC_DIR / "sampling.cu",
+                    here / "renorm_fast.cu",
+                    jit_env.FLASHINFER_CSRC_DIR / "flashinfer_sampling_binding.cu",
+                ],
+                extra_include_paths=[str(here), str(jit_env.FLASHINFER_CSRC_DIR)],
+            ).build_and_load()
+        except Exception as e:  # keep serving on the stock kernel
+            logging.getLogger(__name__).warning("SGLANG_NS_FAST_TOPP disabled: %s", e)
+            _FAST_TOPP = False
+    return _fast_mod
+
+
+def _fast_top_p_renorm(probs: torch.Tensor, top_p: torch.Tensor) -> Optional[torch.Tensor]:
+    mod = _fast_topp_module()
+    if (
+        mod is None
+        or probs.dtype != torch.float32
+        or not probs.is_contiguous()
+        or not isinstance(top_p, torch.Tensor)
+    ):
+        return None
+    bs, vocab = probs.shape
+    a = lambda x: ((x + 255) // 256) * 256
+    buf = max(a(vocab // 32), 256)
+    ws = torch.empty(
+        a(384 * bs) + a(8 * 2048 * bs) + a(4 * 2048 * bs) + 2 * a(4 * buf * bs),
+        dtype=torch.uint8,
+        device=probs.device,
+    )
+    out = torch.empty_like(probs)
+    mod.top_p_renorm_probs(probs, out, top_p.float(), 0.0, True, ws)
+    return out
+
+
 def _top_p_renorm_prob(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
@@ -71,6 +130,10 @@ def _top_p_renorm_prob(
 ) -> torch.Tensor:
     if deterministic is None:
         deterministic = renorm_deterministic()
+    if _FAST_TOPP and deterministic and probs.is_cuda:
+        out = _fast_top_p_renorm(probs, top_p)
+        if out is not None:
+            return out
     if deterministic and _FI_TOP_P_DETERMINISTIC and probs.is_cuda:
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
@@ -115,3 +178,6 @@ __all__ = [
     "top_k_renorm_prob",
     "top_p_renorm_prob",
 ]
+
+if _FAST_TOPP:
+    _fast_topp_module()  # build at startup, not on the first sampled request

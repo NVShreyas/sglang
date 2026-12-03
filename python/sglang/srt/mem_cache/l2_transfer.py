@@ -207,6 +207,15 @@ class L2TransferEngine:
             transfers, self.device_to_host_stream, "device_to_host"
         ) as (transfers, completion):
             for transfer in transfers:
+                if getattr(transfer.host_pool, "ns_share", False):
+                    from sglang.srt.mem_cache.ns_host_share import owner_filter
+
+                    h, d = owner_filter(
+                        transfer.host_pool, transfer.host_indices, transfer.device_indices
+                    )
+                    if h.numel() == 0:
+                        continue
+                    transfer = transfer._replace(host_indices=h, device_indices=d)
                 transfer.host_pool.backup_from_device_all_layer_physical(
                     transfer.device_pool,
                     transfer.host_indices,

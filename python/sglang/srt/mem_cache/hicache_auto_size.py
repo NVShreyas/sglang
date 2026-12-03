@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.device_pool_info import IndexKeyBufferInfo
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
     MHATokenToKVPool,
     MiniMaxSparseKVPool,
     MLATokenToKVPool,
@@ -102,6 +104,17 @@ def _estimate_hicache_bytes(
             "set --hicache-ratio or --hicache-size explicitly."
         )
     total = _pool_bytes(pool)
+    # Index-key sidecars the hybrid pool owns beside its KV (SDSA, QSA) mirror
+    # one host slot per KV slot, and the views above do not count them.
+    if isinstance(pool, HybridLinearKVPool):
+        # Sharded index-key storage keeps 1/world of the keys on device; the host mirror is whole.
+        shard_world = pool.idx_shard[1] if getattr(pool, "idx_shard", None) else 1
+        total += shard_world * sum(
+            buffer.nbytes
+            for info in pool.get_device_pool_infos()
+            if isinstance(info.buffer_info, IndexKeyBufferInfo)
+            for buffer in info.buffer_info.buffers
+        )
     if params.req_to_token_pool.holds_state_slots:
         total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
     drafts = params.mtp_draft_device_pools

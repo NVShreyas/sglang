@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import functools
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -107,6 +108,7 @@ if not _is_cuda and not _is_hip and not _is_xpu:
 padding_size = get_moe_padding_size(_use_aiter)
 
 logger = logging.getLogger(__name__)
+_NS_GDP_GLUE = os.environ.get("SGLANG_NS_GDP_GLUE", "0") == "1"
 
 
 def _validate_fused_swiglu_interleaved(
@@ -934,12 +936,18 @@ def _fused_moe_kernel_sequence(
         intermediate_cache2 = F.gelu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
         gemm1_out = intermediate_cache1.view(-1, N)
-        if gemm1_limit is not None:
-            # Nemotron Shortcut: relu(c * tanh(x / c))^2, the soft clamp taken in FP32.
-            gemm1_out = (gemm1_limit * torch.tanh(gemm1_out.float() / gemm1_limit)).to(
-                gemm1_out.dtype
-            )
-        intermediate_cache2 = torch.square(F.relu(gemm1_out))
+        if gemm1_limit is not None and _NS_GDP_GLUE and gemm1_out.dtype == torch.bfloat16 and gemm1_out.is_contiguous():
+            # SGLANG_NS_GDP_GLUE: the same math as the 6 torch launches below, in one kernel (bit-identical).
+            from sglang.srt.models.nemotron_shortcut_fused import clamped_relu2_fused
+
+            intermediate_cache2 = clamped_relu2_fused(gemm1_out, gemm1_limit)
+        else:
+            if gemm1_limit is not None:
+                # Nemotron Shortcut: relu(c * tanh(x / c))^2, the soft clamp taken in FP32.
+                gemm1_out = (gemm1_limit * torch.tanh(gemm1_out.float() / gemm1_limit)).to(
+                    gemm1_out.dtype
+                )
+            intermediate_cache2 = torch.square(F.relu(gemm1_out))
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 
