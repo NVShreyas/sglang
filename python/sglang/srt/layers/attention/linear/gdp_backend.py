@@ -331,6 +331,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         self.prefill_graph_max_seqs = min(self.req_to_token_pool.size, 32)
+        self.fuse_extend_glue = get_exec().kernel.enable_shortcut_fused_glue
         # Host state the eager break reads when a captured graph replays.
         self._graph_pass: Optional[_GraphPassState] = None
         text_config = model_runner.model_config.hf_text_config
@@ -642,9 +643,20 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 layer, forward_batch, mixed_qkv, a, b
             ).unsqueeze(0)
         if self.prefill_graph_metadata is not None:
+            if self.fuse_extend_glue:
+                from sglang.srt.layers.attention.linear.gdp_extend_glue import (
+                    forward_extend_in_graph,
+                )
+
+                return forward_extend_in_graph(
+                    self, layer, mixed_qkv, a, b, kwargs.get("linear_attn_output")
+                )
             return self._forward_extend_in_graph(
                 layer, mixed_qkv, a, b, kwargs.get("linear_attn_output")
             )
+        if self.fuse_extend_glue:
+            # The mixer passes the strided projection; the eager paths keep the dense layout.
+            mixed_qkv = mixed_qkv.contiguous()
         metadata = self.forward_metadata
         plan = self.track_plan
         layer_cache = self.state_layer_cache(layer.layer_id)

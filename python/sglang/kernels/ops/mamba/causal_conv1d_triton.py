@@ -73,6 +73,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_N: tl.constexpr,
     USE_BLOCK_TABLE: tl.constexpr = False,
     OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
+    SPLIT3_W0: tl.constexpr = 0,
+    SPLIT3_W1: tl.constexpr = 0,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -452,6 +454,22 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     + output_token * OUTPUT_SPLIT_SIZE
                     + idx_feats % OUTPUT_SPLIT_SIZE
                 )
+            elif SPLIT3_W0:
+                # Channels [0, W0), [W0, W0 + W1) and [W0 + W1, dim) go to three dense
+                # [tokens, width] planes stored one after another in one buffer.
+                in0 = idx_feats < SPLIT3_W0
+                in1 = idx_feats < SPLIT3_W0 + SPLIT3_W1
+                tt = total_tokens.to(tl.int64)
+                base = tl.where(
+                    in0, 0, tl.where(in1, tt * SPLIT3_W0, tt * (SPLIT3_W0 + SPLIT3_W1))
+                )
+                width = tl.where(
+                    in0, SPLIT3_W0, tl.where(in1, SPLIT3_W1, dim - SPLIT3_W0 - SPLIT3_W1)
+                )
+                seg_col = tl.where(
+                    in0, 0, tl.where(in1, SPLIT3_W0, SPLIT3_W0 + SPLIT3_W1)
+                )
+                o_ptrs = o_ptr + base + output_token * width + (idx_feats - seg_col)
             else:
                 o_ptrs = (
                     o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
@@ -512,6 +530,7 @@ def _causal_conv1d_fn_triton(
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
     output_split_size: int = 0,
+    split3: Optional[tuple] = None,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -560,6 +579,10 @@ def _causal_conv1d_fn_triton(
         plane, or zero for the original layout. Must divide dim.
     out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
         output_split_size) when output_split_size is nonzero.
+    split3: optional (w0, w1): write channels [0, w0), [w0, w0 + w1) and
+        [w0 + w1, dim) as three dense (cu_seq_len, width) planes one after
+        another in a flat buffer of dim * cu_seq_len elements. x may be a
+        strided channel-last view. Not combined with output_split_size.
     """
     if isinstance(activation, bool) and activation:
         activation = "silu"
@@ -582,6 +605,11 @@ def _causal_conv1d_fn_triton(
             dtype=x.dtype,
             device=x.device,
         )
+    elif split3 is not None:
+        # [tokens * dim]: three dense planes (see SPLIT3_* in the kernel)
+        if output_split_size or sum(split3) >= dim or min(split3) <= 0:
+            raise ValueError("split3 must split dim into three nonempty parts")
+        out = o_ptr = torch.empty(dim * cu_seqlen, dtype=x.dtype, device=x.device)
     elif o_ptr is not None:
         out = o_ptr.t()
     else:
@@ -621,6 +649,10 @@ def _causal_conv1d_fn_triton(
         stride_o_seq = 0
         stride_o_dim = 1
         stride_o_token = output_split_size
+    elif split3 is not None:
+        stride_o_seq = 0
+        stride_o_dim = 1
+        stride_o_token = 1
     elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
@@ -709,6 +741,8 @@ def _causal_conv1d_fn_triton(
         BLOCK_N=256,
         USE_BLOCK_TABLE=block_table is not None,
         OUTPUT_SPLIT_SIZE=output_split_size,
+        SPLIT3_W0=0 if split3 is None else split3[0],
+        SPLIT3_W1=0 if split3 is None else split3[1],
         num_stages=2,
         num_warps=2,
     )
@@ -795,6 +829,7 @@ class CausalConv1dOp(BaseFusedOp):
         validate_data=False,
         block_table: Optional[torch.Tensor] = None,
         output_split_size: int = 0,
+        split3: Optional[tuple] = None,
         **kwargs,
     ) -> torch.Tensor:
         return _causal_conv1d_fn_triton(
@@ -811,6 +846,7 @@ class CausalConv1dOp(BaseFusedOp):
             validate_data=validate_data,
             block_table=block_table,
             output_split_size=output_split_size,
+            split3=split3,
             **kwargs,
         )
 
@@ -829,6 +865,7 @@ class CausalConv1dOp(BaseFusedOp):
         validate_data=False,
         block_table: Optional[torch.Tensor] = None,
         output_split_size: int = 0,
+        split3: Optional[tuple] = None,
         **kwargs,
     ) -> torch.Tensor:
         flydsl_conv = _flydsl_causal_conv1d()
@@ -841,6 +878,7 @@ class CausalConv1dOp(BaseFusedOp):
         if (
             block_table is None
             and not output_split_size
+            and split3 is None
             and (conv_states is None or conv_states.is_contiguous())
             and _flydsl_beats_triton(x)
             and not is_batch_invariant_mode_enabled()
@@ -876,6 +914,7 @@ class CausalConv1dOp(BaseFusedOp):
             validate_data=validate_data,
             block_table=block_table,
             output_split_size=output_split_size,
+            split3=split3,
             **kwargs,
         )
 
@@ -897,6 +936,7 @@ def causal_conv1d_fn(
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
     output_split_size: int = 0,
+    split3: Optional[tuple] = None,
     **kwargs,
 ) -> torch.Tensor:
     return _CAUSAL_CONV1D_OP(
@@ -913,6 +953,7 @@ def causal_conv1d_fn(
         validate_data=validate_data,
         block_table=block_table,
         output_split_size=output_split_size,
+        split3=split3,
         **kwargs,
     )
 

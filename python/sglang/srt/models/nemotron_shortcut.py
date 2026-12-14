@@ -370,9 +370,17 @@ class NemotronShortcutGDPMixer(nn.Module):
         projected, _ = self.in_proj(hidden_states)
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
         a = self._clamp_decay_input(a)
-        core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
-        core = core.reshape(-1, self.value_dim)
-        core = self.norm(core, z.contiguous())
+        fm = forward_batch.forward_mode
+        if self.fuse_glue and fm.is_extend() and not fm.is_target_verify():
+            # The extend path reads the strided projection in place (gdp_extend_glue.py);
+            # its eager fallback makes its own copy.
+            core = self.attn(forward_batch, mixed_qkv=mixed_vkq, a=a, b=b)
+            core = core.reshape(-1, self.value_dim)
+            core = self.norm(core, z)
+        else:
+            core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
+            core = core.reshape(-1, self.value_dim)
+            core = self.norm(core, z.contiguous())
         out, _ = self.out_proj(core)
         return out
 
@@ -964,7 +972,21 @@ class NemotronShortcutTextModel(nn.Module):
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
         # The wide residual streams are carried in FP32.
-        streams = input_embeds.repeat(1, self.num_streams).float()
+        if (
+            _glue_flags()[0]
+            and input_embeds.dtype == torch.bfloat16
+            and input_embeds.is_contiguous()
+        ):
+            # One cast-and-broadcast launch instead of repeat + float (same values); the
+            # explicit width keeps an idle attention-DP rank with zero rows well formed.
+            streams = (
+                input_embeds.unsqueeze(1)
+                .expand(-1, self.num_streams, -1)
+                .to(torch.float32)
+                .reshape(input_embeds.shape[0], self.num_streams * input_embeds.shape[-1])
+            )
+        else:
+            streams = input_embeds.repeat(1, self.num_streams).float()
         for layer in self.layers:
             streams = layer(streams, forward_batch)
         return self.norm(self.residual_readout(streams))
