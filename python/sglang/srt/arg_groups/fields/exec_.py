@@ -300,6 +300,10 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Nemotron Shortcut: with --enable-shortcut-fused-gdp-verify and --enable-shortcut-fused-glue-quant, run the GDP gated RMSNorm and the NVFP4 activation quantization for out_proj as one kernel in target-verify steps. Bit-identical to the separate kernels.",
     ] = False
+    enable_fused_mamba_verify_commit: A[
+        bool,
+        "Hybrid mamba models with MTP: commit the accepted SSM state, the track slots and the conv windows of all layers after a verify step in one launch instead of three. Used when the model has a single conv state type and no source row remapping. Bit-identical to the default path.",
+    ] = False
     enable_sdsa_fused_qkv_cast: A[
         bool,
         "SDSA attention with an fp8 KV cache: cast q, k and v to fp8 in one launch per layer instead of three, and build the target-verify row tables once per forward instead of once per layer. Bit-identical to the default path.",

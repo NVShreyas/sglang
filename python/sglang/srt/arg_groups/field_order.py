@@ -616,5 +616,6 @@ POSITIONAL_FIELD_ORDER = (
     "enable_shortcut_decode_bundle",
     "enable_shortcut_gated_norm_quant",
     "enable_sdsa_fused_qkv_cast",
+    "enable_fused_mamba_verify_commit",
 )
 # fmt: on

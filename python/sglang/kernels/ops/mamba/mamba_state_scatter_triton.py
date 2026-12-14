@@ -788,6 +788,12 @@ def fused_conv_window_scatter_multi(
     )
 
 
+def _fused_commit_enabled() -> bool:
+    from sglang.srt.runtime_context import get_exec
+
+    return get_exec().kernel.enable_fused_mamba_verify_commit
+
+
 def scatter_mamba_states_after_mtp_verify(
     mamba_caches,
     state_indices_tensor: torch.Tensor,
@@ -804,6 +810,41 @@ def scatter_mamba_states_after_mtp_verify(
     verify keeps no per-draft SSM snapshot and replays the accepted state."""
     ssm_states = mamba_caches.temporal
     intermediate_state_cache = mamba_caches.intermediate_ssm
+
+    if (
+        not skip_ssm
+        and src_indices_raw is None
+        and ssm_states.numel() > 0
+        and _fused_commit_enabled()
+    ):
+        pairs = [
+            (conv, window)
+            for conv, window in zip(
+                mamba_caches.conv, mamba_caches.intermediate_conv_window
+            )
+            if conv.numel() > 0
+        ]
+        if (
+            len(pairs) == 1
+            and _conv_multi_eligible(pairs)
+            and ssm_states[0, 0].is_contiguous()
+            and intermediate_state_cache[0, 0, 0].is_contiguous()
+        ):
+            from sglang.kernels.ops.mamba.mamba_fused_commit import (
+                commit_after_verify,
+            )
+
+            commit_after_verify(
+                ssm_states,
+                intermediate_state_cache,
+                pairs[0][0],
+                pairs[0][1],
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
+            return
 
     if ssm_states.numel() > 0 and not skip_ssm:
         fused_mamba_state_scatter_with_mask(
