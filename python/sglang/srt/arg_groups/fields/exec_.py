@@ -288,6 +288,10 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Nemotron Shortcut: with --enable-shortcut-fused-glue, also produce the NVFP4 activation quantization (packed values and swizzled block scales) for the next W4A4 linear inside the glue kernels, for steps of at most 1024 rows. Bit-identical to the standalone FlashInfer quantization. Needs an NVFP4 W4A4 checkpoint on SM100.",
     ] = False
+    enable_shortcut_decode_gemm_overlap: A[
+        bool,
+        "Nemotron Shortcut: inside the full CUDA graphs (decode, target verify, draft extend), run independent small GEMM chains of a layer on side streams: the routed branch up to the experts (router, top-k, fc1) beside the mixer, the shared expert beside the routed experts, and the SDSA indexer query/key projections beside the qkv projection. Same kernels and operands, so results are bit-identical; only the graph topology changes. Needs --enable-shortcut-fused-glue (no effect without it); not used with attention data parallelism. Experimental.",
+    ] = False
     enable_amd_monokernel: A[
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",

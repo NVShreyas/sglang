@@ -612,5 +612,6 @@ POSITIONAL_FIELD_ORDER = (
     "max_running_requests_cap",
     "enable_shortcut_fused_glue",
     "enable_shortcut_fused_glue_quant",
+    "enable_shortcut_decode_gemm_overlap",
 )
 # fmt: on

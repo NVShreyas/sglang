@@ -40,6 +40,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_scatter,
@@ -62,6 +63,7 @@ from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    should_skip_mlp_all_reduce,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -102,6 +104,57 @@ def _glue_flags() -> tuple[bool, bool]:
     kernel = get_exec().kernel
     glue = kernel.enable_shortcut_fused_glue
     return glue, glue and kernel.enable_shortcut_fused_glue_quant
+
+
+def _overlap_enabled() -> bool:
+    """Decode GEMM overlap (needs the fused layer path, which is off under attention DP)."""
+    return (
+        get_exec().kernel.enable_shortcut_decode_gemm_overlap
+        and _fused_layers_enabled()
+    )
+
+
+# Side streams for the overlapped chains, one set per device. They are created when the first
+# layer is built (never during graph capture) and every fork is joined again inside the same layer,
+# so a capture always ends with all side streams joined.
+_OV_STREAMS: dict = {}
+
+
+def _ov_streams() -> tuple:
+    dev = torch.cuda.current_device()
+    st = _OV_STREAMS.get(dev)
+    if st is None:
+        st = _OV_STREAMS[dev] = tuple(torch.cuda.Stream() for _ in range(3))
+    return st
+
+
+def _overlap_ok(rows: int, forward_batch) -> bool:
+    """Overlap only inside full CUDA graphs (decode, target verify, draft extend): prefill is
+    captured piecewise, where a fork/join could straddle two pieces, and eager steps gain nothing."""
+    mode = forward_batch.forward_mode
+    return (
+        0 < rows <= _QUANT_MAX_ROWS
+        and (
+            mode.is_decode_or_idle()
+            or mode.is_target_verify()
+            or mode.is_draft_extend_v2()
+        )
+        and not get_forward().sp_active
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
+def _row_reduce(lin, out: torch.Tensor) -> torch.Tensor:
+    """The TP all-reduce that `RowParallelLinear.forward` would apply after the GEMM, for a
+    partial produced with `skip_all_reduce=True` (non-DP-attention layout)."""
+    _, tp_size = get_group_rank_size(lin.tp_group)
+    if (
+        (lin.reduce_results and tp_size > 1) or lin.use_decode_attn_tp
+    ) and not should_skip_mlp_all_reduce():
+        if lin.parallel_group == "tp":
+            return get_parallel().tp_group.all_reduce(out)
+        return tensor_model_parallel_all_reduce(out)
+    return out
 
 
 def _fp4_gs(lin) -> Optional[torch.Tensor]:
@@ -267,7 +320,7 @@ class NemotronShortcutMLP(nn.Module):
             prefix=add_prefix("down_proj", prefix),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _down_input(self, x: torch.Tensor):
         x, _ = self.up_proj(x)
         if (
             self.fuse_quant
@@ -277,9 +330,16 @@ class NemotronShortcutMLP(nn.Module):
             and (gs := _fp4_gs(self.down_proj)) is not None
         ):
             # relu2 and the NVFP4 quantization of its output in one kernel.
-            x, _ = self.down_proj(_fz().clamped_relu2_fp4(x, self.clamp_value, gs))
-            return x
-        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value, self.fuse_glue))
+            return _fz().clamped_relu2_fp4(x, self.clamp_value, gs)
+        return clamped_relu2(x, self.clamp_value, self.fuse_glue)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x, _ = self.down_proj(self._down_input(x))
+        return x
+
+    def forward_partial(self, x: torch.Tensor) -> torch.Tensor:
+        """`forward` without the TP all-reduce; finish it with `_row_reduce(self.down_proj, ...)`."""
+        x, _ = self.down_proj(self._down_input(x), skip_all_reduce=True)
         return x
 
 
@@ -474,17 +534,36 @@ class NemotronShortcutAttention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
         )
+        self.overlap = self.indexer is not None and _overlap_enabled()
+        if self.overlap:
+            _ov_streams()
 
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        ov = self.overlap and _overlap_ok(hidden_states.shape[0], forward_batch)
+        if ov:
+            # The indexer's query and key projections only need the block input: run them
+            # beside the qkv projection.
+            cur = torch.cuda.current_stream()
+            s1, s2, _ = _ov_streams()
+            s1.wait_stream(cur)
+            s2.wait_stream(cur)
+            with torch.cuda.stream(s1):
+                index_q, _ = self.indexer.q_proj(hidden_states)
+            with torch.cuda.stream(s2):
+                index_k, _ = self.indexer.k_proj(hidden_states)
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
         else:
-            index_q, _ = self.indexer.q_proj(hidden_states)
-            index_k, _ = self.indexer.k_proj(hidden_states)
+            if ov:
+                cur.wait_stream(s1)
+                cur.wait_stream(s2)
+            else:
+                index_q, _ = self.indexer.q_proj(hidden_states)
+                index_k, _ = self.indexer.k_proj(hidden_states)
             out = self.attn(
                 q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
             )
@@ -666,15 +745,42 @@ class NemotronShortcutMoE(nn.Module):
         dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
         return local
 
-    def _forward(
-        self, routed_input: torch.Tensor, shared_input: torch.Tensor
-    ) -> torch.Tensor:
+    def routed_prep(self, routed_input: torch.Tensor):
+        """Everything of the routed branch before the experts: router, top-k, fc1 latent."""
         # Megatron routes in FP32; BF16 operands with FP32 accumulation match it.
         router_logits = torch.mm(
             routed_input, self.gate.weight.t(), out_dtype=torch.float32
         )
         topk_output = self.topk(routed_input, router_logits)
         latent, _ = self.fc1_latent_proj(routed_input)
+        return latent, topk_output
+
+    def forward_overlap(
+        self, routed_input: torch.Tensor, shared_input: torch.Tensor, prep
+    ):
+        """Decode-graph topology. `prep` is `routed_prep(routed_input)` computed on a side stream
+        (forked by the caller, joined here). The shared expert runs on another side stream beside
+        the routed experts; its all-reduce stays on the main stream after the join. Same kernels
+        and operands as `_forward`; returns (fc2 output, shared output) unsummed."""
+        cur = torch.cuda.current_stream()
+        _, s2, s3 = _ov_streams()
+        s2.wait_stream(cur)
+        with torch.cuda.stream(s2):
+            shared_partial = self.shared_experts.forward_partial(shared_input)
+        cur.wait_stream(s3)
+        latent, topk_output = prep
+        routed = self.experts(latent, topk_output)
+        if self.reduce_routed:
+            routed = tensor_model_parallel_all_reduce(routed)
+        out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
+        cur.wait_stream(s2)
+        shared = _row_reduce(self.shared_experts.down_proj, shared_partial)
+        return out, shared
+
+    def _forward(
+        self, routed_input: torch.Tensor, shared_input: torch.Tensor
+    ) -> torch.Tensor:
+        latent, topk_output = self.routed_prep(routed_input)
         routed = self.experts(latent, topk_output)
         if self.reduce_routed:
             routed = tensor_model_parallel_all_reduce(routed)
@@ -795,6 +901,9 @@ class ShortcutMoELayer(nn.Module):
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
         self.fuse_layer = _fused_layers_enabled()
         self.fuse_quant = _glue_flags()[1]
+        self.overlap = _overlap_enabled()
+        if self.overlap:
+            _ov_streams()
         # Checkpoint names: `mixer` for GDP, `self_attn` for attention.
         mixer = _build_mixer(config, layer_type, layer_id, quant_config, prefix)
         if self.uses_gdp:
@@ -827,6 +936,19 @@ class ShortcutMoELayer(nn.Module):
         eps, reads = self.first_reads(streams.shape[0])
         _, (routed_input, mixer_input) = fz.wide_step(streams, eps=eps, reads=reads)
         mixer = self.mixer if self.uses_gdp else self.self_attn
+        ov = (
+            self.overlap
+            and self.moe.shared_experts is not None
+            and _overlap_ok(routed_input.shape[0], forward_batch)
+        )
+        prep = None
+        if ov:
+            # The routed branch up to the experts only needs the block input: run it beside the mixer.
+            cur = torch.cuda.current_stream()
+            s3 = _ov_streams()[2]
+            s3.wait_stream(cur)
+            with torch.cuda.stream(s3):
+                prep = self.moe.routed_prep(routed_input)
         mixer_out = mixer(mixer_input, forward_batch).to(torch.bfloat16).contiguous()
         gamma, wgt = self.mixer_residual_connection.fused_write_coeffs()
         shared_read = (
@@ -847,12 +969,17 @@ class ShortcutMoELayer(nn.Module):
             write=(mixer_out, None, gamma, wgt),
             reads=[shared_read],
         )
-        update = self.moe(routed_input, shared_input, forward_batch)
+        shared = None
+        if ov:
+            update, shared = self.moe.forward_overlap(routed_input, shared_input, prep)
+            shared = shared.to(torch.bfloat16).contiguous()
+        else:
+            update = self.moe(routed_input, shared_input, forward_batch)
         gamma, wgt = self.moe_residual_connection.fused_write_coeffs()
         streams, _ = fz.wide_step(
             streams,
             eps=eps,
-            write=(update.to(torch.bfloat16).contiguous(), None, gamma, wgt),
+            write=(update.to(torch.bfloat16).contiguous(), shared, gamma, wgt),
         )
         return streams
 
