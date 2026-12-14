@@ -137,11 +137,10 @@ def _quant_rows_ok(rows: int) -> bool:
 
 
 def _fused_layers_enabled() -> bool:
-    """Fused wide-residual layer path; off under DP attention (per-rank row counts
-    differ and idle ranks have no rows)."""
-    return _glue_flags()[0] and not (
-        is_dp_attention_enabled() and get_parallel().attn_dp_size > 1
-    )
+    """Fused wide-residual layer path. Under DP attention it stays on: the glue
+    kernels work on each rank's own rows, and an idle rank (no rows) never takes
+    the fused branch of a layer's forward."""
+    return _glue_flags()[0]
 
 
 def clamped_relu2(
@@ -837,6 +836,8 @@ class ShortcutMoELayer(nn.Module):
             self.fuse_quant
             and _quant_rows_ok(streams.shape[0])
             and self.moe.shared_experts is not None
+            # The DP gather moves bf16 rows, so the shared input stays bf16.
+            and not self.moe.gather_tokens
         ):
             gs = _fp4_gs(self.moe.shared_experts.up_proj)
             if gs is not None:

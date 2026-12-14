@@ -282,7 +282,7 @@ class ExecKernel(msgspec.Struct):
     ] = False
     enable_shortcut_fused_glue: A[
         bool,
-        "Nemotron Shortcut: run the wide-residual glue around each layer (stream write, weighted read, RMSNorm), the MoE router top-k, the squared-ReLU activation and the GDP decay clamp as fused Triton kernels instead of about 45 small torch ops per layer. Matches the default path up to float rounding of the router weights and about one ulp in RMSNorm. Not used with attention data parallelism.",
+        "Nemotron Shortcut: run the wide-residual glue around each layer (stream write, weighted read, RMSNorm), the MoE router top-k, the squared-ReLU activation and the GDP decay clamp as fused Triton kernels instead of about 45 small torch ops per layer. Matches the default path up to float rounding of the router weights and about one ulp in RMSNorm. Also used with attention data parallelism, where each rank fuses its own rows (the quantization fusion is then not applied to the MoE shared-expert input, which is gathered in bf16).",
     ] = False
     enable_shortcut_fused_glue_quant: A[
         bool,

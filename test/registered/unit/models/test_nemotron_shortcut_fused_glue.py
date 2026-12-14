@@ -3,6 +3,7 @@ fused kernels against torch references (SM100)."""
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -50,6 +51,20 @@ def _has_sm100() -> bool:
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] == 10
     )
+
+
+class TestFusedLayersUnderDP(CustomTestCase):
+    """The fused layer path follows the glue flag, also under attention DP."""
+
+    def test_follows_flag_under_dp(self):
+        dp = SimpleNamespace(attn_dp_size=4)
+        for glue in (True, False):
+            with (
+                mock.patch.object(ns, "_glue_flags", return_value=(glue, False)),
+                mock.patch.object(ns, "get_parallel", return_value=dp),
+                mock.patch.object(ns, "is_dp_attention_enabled", return_value=True),
+            ):
+                self.assertEqual(ns._fused_layers_enabled(), glue)
 
 
 @unittest.skipIf(fz is None, "needs triton")
