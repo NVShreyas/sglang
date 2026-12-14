@@ -492,6 +492,12 @@ def check_server_args(server_args: Any):
     # Check LoRA
     check_lora_server_args(server_args)
 
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import (
+        check_nemotron_shortcut_server_args,
+    )
+
+    check_nemotron_shortcut_server_args(server_args)
+
     # Check speculative decoding
     if cfg.speculative_algorithm is not None:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm

@@ -228,8 +228,14 @@ def resolve_hicache_host_memory_mode(server_args: Any):
 
 def resolve_hicache_dcp_compatibility(server_args: Any):
 
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import shards_kv_over_dcp
+
     cfg = resolving_view(server_args)
     if cfg.dcp_size <= 1 or not cfg.enable_hierarchical_cache:
+        return
+    if shards_kv_over_dcp(server_args):
+        # Nemotron Shortcut keeps its own host mirrors; the MLA index translation
+        # checked below does not apply.
         return
     if (
         cfg.hicache_storage_backend is not None

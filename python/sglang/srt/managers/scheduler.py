@@ -2365,7 +2365,7 @@ class Scheduler(
         if self.tree_cache.storage_kv_events_enabled:
             result_dict["kv_event_sources"] = (
                 self.kv_events_publisher.local_kv_event_sources(
-                    self.page_size * get_parallel().dcp_size
+                    self.page_size * get_parallel().attn_dcp_size
                 )
             )
         return result_dict

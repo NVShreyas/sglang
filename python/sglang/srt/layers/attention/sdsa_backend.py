@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
+from sglang.srt.distributed.parallel_state import get_attn_tp_group
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
@@ -83,6 +84,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
 
     decode_select_enabled = False
     decode_select = None
+    sharded_select_enabled = False
+    sharded_indexer = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -119,6 +122,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.decode_select_enabled = (
             envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get()
         )
+        # --dcp-size > 1 shards the select over the attention-TP ranks (the server
+        # arguments check that it needs the decode select).
+        self.sharded_select_enabled = get_parallel().dcp_size > 1
 
     # ------------------------------------------------------------------
     # Metadata
@@ -250,6 +256,28 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             layer.layer_id, forward_batch.out_cache_loc, index_k
         )
 
+    def _get_sharded_indexer(self, sel, create: bool):
+        """Rank-sharded scorer; None unless enabled and the attention-TP group has more
+        than one rank."""
+        if not self.sharded_select_enabled:
+            return None
+        if self.sharded_indexer is None and create:
+            grp = get_attn_tp_group()
+            if grp.world_size > 1:
+                from sglang.srt.layers.attention.sdsa_decode_select import (
+                    ShardedIndexer,
+                )
+
+                self.sharded_indexer = ShardedIndexer(
+                    sel,
+                    grp.device_group,
+                    grp.rank_in_group,
+                    grp.world_size,
+                    len(self.index_pool.sdsa_index_k_buffer_pool),
+                    sel.device,
+                )
+        return self.sharded_indexer
+
     def _decode_select_attention(
         self, q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
     ):
@@ -266,10 +294,28 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             )
         num_rows = q.shape[0]
         batch = forward_batch.req_pool_indices.shape[0]
+        capturing = torch.cuda.is_current_stream_capturing()
+        # The sharded scorer is created and compiled eagerly (collective rendezvous),
+        # never inside a graph capture.
+        shidx = self._get_sharded_indexer(sel, create=not capturing)
+        if shidx is not None and not capturing and batch > 0 and num_rows % batch == 0:
+            if index_q.dtype == torch.bfloat16 and index_q.is_contiguous():
+                shidx.warm(index_q, index_keys, num_rows // batch)
         if not sel.applicable(index_q, index_keys, num_rows, batch, forward_batch):
             return None
         r = num_rows // batch
-        slots = sel.select(index_q, index_keys, sel.get_prep(forward_batch, rows, r), r)
+        prep = sel.get_prep(forward_batch, rows, r)
+        if shidx is not None and shidx.applicable(num_rows):
+            slots = shidx.select(
+                index_q,
+                index_keys,
+                prep,
+                shidx.get_prep_shard(forward_batch, prep, r),
+                r,
+                self.index_pool._transfer_full_attention_id(layer.layer_id),
+            )
+        else:
+            slots = sel.select(index_q, index_keys, prep, r)
         topk = self.index_topk
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
         o = trtllm_batch_decode_with_kv_cache(

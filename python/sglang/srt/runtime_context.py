@@ -159,7 +159,14 @@ def derive_parallel_widths(
 
 
 def parallel_widths_of(cfg: Any) -> dict:
-    """Return derived parallel settings from resolved configuration."""
+    """Return derived parallel settings from resolved configuration.
+
+    ``dcp_enabled`` (and with it ``attn_dcp_size``) describes the generic decode
+    context parallelism: the DCP group, the widened allocator and the cyclic KV
+    layout. A model that shards its KV cache over the attention-TP group itself
+    (Nemotron Shortcut) turns none of that on for ``--dcp-size > 1``; it reads
+    ``dcp_size`` directly.
+    """
     return derive_parallel_widths(
         tp_size=cfg.tp_size,
         attn_cp_size=cfg.attn_cp_size,
@@ -167,8 +174,14 @@ def parallel_widths_of(cfg: Any) -> dict:
         moe_ep_size=cfg.ep_size,
         moe_dp_size=cfg.moe_dp_size,
         dcp_size=cfg.dcp_size,
-        dcp_enabled=cfg.dcp_size > 1,
+        dcp_enabled=cfg.dcp_size > 1 and not _model_shards_kv_itself(cfg),
     )
+
+
+def _model_shards_kv_itself(cfg: Any) -> bool:
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import shards_kv_over_dcp
+
+    return shards_kv_over_dcp(cfg)
 
 
 def launch_world_size_of(cfg: Any):

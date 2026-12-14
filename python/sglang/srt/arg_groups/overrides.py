@@ -64,6 +64,7 @@ from sglang.srt.configs.quant_utils import (
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
+    attn_dcp_size_of,
     attn_dp_enabled_of,
     get_context,
     get_platform,
@@ -222,7 +223,7 @@ def kv_event_block_size_of(cfg: Any) -> int:
     Under DCP the radix tree pages at ``page_size * dcp_size``
     (`mem_cache/kv_cache_builder.py`), and subscribers key on this.
     """
-    return cfg.page_size * cfg.dcp_size
+    return cfg.page_size * attn_dcp_size_of(cfg)
 
 
 def modelexpress_config_of(cfg: Any) -> dict:
@@ -1828,9 +1829,13 @@ def _data_parallelism_defaults(view: Any) -> dict:
 
 @register_post_process
 def _dcp_comm_backend_default(view: Any) -> dict:
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import shards_kv_over_dcp
+
     if view.dcp_comm_backend is not None:
         return {}
-    if view.dcp_size <= 1:
+    if view.dcp_size <= 1 or shards_kv_over_dcp(view):
+        # Nemotron Shortcut shards over the attention-TP group with its own
+        # exchange; the DCP group and its communication backends are not built.
         return {"dcp_comm_backend": "ag_rs"}
     platform = get_platform()
     if is_fi_a2a_supported(

@@ -213,3 +213,347 @@ class SdsaDecodeSelect:
             flat, self.table_flat, out, n, BLOCK=1024
         )
         return out
+
+
+# ----------------------------------------------------------------------------------------------
+# Sharded decode select.
+#
+# Index keys are replicated on every attention-TP rank, so the generic path makes each of the N
+# ranks read and score ALL keys. Here rank r scores pages [r*Pq, (r+1)*Pq) of every request
+# (Pq = ceil(pages / N)), takes its local exact Top-K, pushes {score, global position} of its K
+# candidates into the receive buffers of all N ranks (symmetric memory, one release flag per
+# (row, sender)), and every rank merges the N*K candidates with the same cluster Top-K kernel.
+# The merged set is the exact global Top-K (every global Top-K element is in the Top-K of its
+# shard); equal scores at the cutoff are resolved arbitrarily, as in the generic path. Flags
+# reset themselves (the consumer CAS 1 -> 0) and buffers are per layer, so graph replays need
+# no epoch counter.
+# ----------------------------------------------------------------------------------------------
+
+# Most rows (requests x rows per request) one sharded step can carry; sizes the exchange buffers.
+SHARDED_MAX_ROWS = 256
+# From this many rows on, the local Top-K is ONE launch with one CTA per row instead of
+# TOPK_CHUNK_ROWS-row chunks: chunks leave 2-3 launches per layer whose cluster-sync tails
+# serialize, while rows x 1 CTA fits one wave of the GPU. Same kernel, same exact sets; costs a
+# larger overflow buffer (SHARDED_MAX_ROWS x 4 x shard width int32).
+ONE_CHUNK_MIN_ROWS = 96
+
+
+@triton.jit
+def _tid():
+    return tl.inline_asm_elementwise(
+        "mov.u32 $0, %tid.x;", "=r", [], dtype=tl.uint32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def _bar():
+    tl.inline_asm_elementwise(
+        "bar.sync 0;", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+    )
+
+
+@triton.jit
+def _send_rel(addrs):
+    tl.inline_asm_elementwise(
+        """
+    { .reg .u32 %t<1>; .reg .pred %p<1>;
+      s_l: atom.global.release.sys.cas.b32 %t0, [$1], 0, 1;
+      setp.eq.u32 %p0, %t0, 0; @!%p0 bra s_l; }""",
+        "=r, l",
+        [addrs],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _wait_acq(addrs):
+    tl.inline_asm_elementwise(
+        """
+    { .reg .u32 %t<1>; .reg .pred %p<1>;
+      w_l: atom.global.sys.acquire.cas.b32 %t0, [$1], 1, 0;
+      setp.eq.u32 %p0, %t0, 1; @!%p0 bra w_l; }""",
+        "=r, l",
+        [addrs],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _pack_push_kernel(
+    flat,
+    scores,
+    start,
+    peers,
+    ld_s,
+    RANK: tl.constexpr,
+    NR: tl.constexpr,
+    K: tl.constexpr,
+    NCC: tl.constexpr,
+    S_OFF: tl.constexpr,
+    P_OFF: tl.constexpr,
+    F_OFF: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One CTA per row: gather the local Top-K scores, convert the local positions to global
+    ones (``start`` = first global key of this rank's shard of the row), write both into slot
+    RANK of every peer's receive buffer, then release the (row, RANK) flag on every peer."""
+    row = tl.program_id(0)
+    j = tl.arange(0, BLOCK)
+    m = j < K
+    idx = tl.load(flat + row * K + j, mask=m, other=-1)
+    ok = m & (idx >= 0)
+    sc = tl.load(scores + row.to(tl.int64) * ld_s + idx, mask=ok, other=float("-inf"))
+    gp = tl.where(ok, tl.load(start + row) + idx, -1)
+    sci = sc.to(tl.int32, bitcast=True)
+    for r in tl.static_range(NR):
+        pb = tl.load(peers + r).to(tl.pointer_type(tl.int32))
+        tl.store(pb + S_OFF + row * NCC + RANK * K + j, sci, mask=m)
+        tl.store(pb + P_OFF + row * NCC + RANK * K + j, gp, mask=m)
+    _bar()
+    t = tl.arange(0, NR)
+    if _tid() < NR:
+        pbs = tl.load(peers + t).to(tl.pointer_type(tl.int32))
+        _send_rel(pbs + F_OFF + row * NR + RANK)
+
+
+@triton.jit
+def _wait_all_kernel(peers, RANK: tl.constexpr, NR: tl.constexpr, F_OFF: tl.constexpr):
+    row = tl.program_id(0)
+    t = tl.arange(0, NR)
+    pb = tl.load(peers + RANK).to(tl.pointer_type(tl.int32))
+    if _tid() < NR:
+        _wait_acq(pb + F_OFF + row * NR + t)
+    _bar()
+
+
+@triton.jit
+def _final_map_kernel(
+    midx,
+    cp,
+    table,
+    off,
+    out,
+    K: tl.constexpr,
+    NC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One CTA per row. Maps merged candidate -> KV slot and COMPACTS the valid slots to the
+    front (-1 padded): rows with fewer than K keys must list their keys first, the attention
+    kernel reads ``seq_len`` entries."""
+    row = tl.program_id(0)
+    j = tl.arange(0, BLOCK)
+    m = j < K
+    ci = tl.load(midx + row * K + j, mask=m, other=-1)
+    ok = m & (ci >= 0)
+    p = tl.load(cp + row * NC + ci, mask=ok, other=-1)
+    ok = ok & (p >= 0)
+    v = tl.load(table + tl.load(off + row) + p, mask=ok, other=-1)
+    tl.store(out + row * K + j, tl.full([BLOCK], -1, tl.int32), mask=m)
+    _bar()
+    pos = tl.cumsum(ok.to(tl.int32), axis=0) - 1
+    tl.store(out + row * K + pos, v, mask=ok)
+
+
+class ShardedIndexer:
+    """Rank-sharded replacement of ``SdsaDecodeSelect.select`` for decode / verify rows.
+
+    ``world`` must be a power of two (the flag-release kernel indexes peers with
+    ``tl.arange(0, world)``)."""
+
+    def __init__(
+        self,
+        sel: SdsaDecodeSelect,
+        group,
+        rank: int,
+        world: int,
+        num_layers: int,
+        device,
+    ):
+        import torch.distributed._symmetric_memory as symm_mem
+
+        self.sel, self.rank, self.ws, self.device = sel, rank, world, device
+        self.k = sel.top_k
+        self.nc = world * self.k
+        self.rm = SHARDED_MAX_ROWS
+        pages = sel.score_width // 64
+        self.wsh = ((pages + world - 1) // world) * 64
+        self.s_off, self.p_off, self.f_off = 0, self.rm * self.nc, 2 * self.rm * self.nc
+        self.bufs = []
+        for _ in range(num_layers):
+            b = symm_mem.empty(
+                2 * self.rm * self.nc + self.rm * world,
+                dtype=torch.int32,
+                device=device,
+            )
+            b.zero_()
+            hdl = symm_mem.rendezvous(b, group=group)
+            peers = torch.tensor(
+                list(hdl.buffer_ptrs), dtype=torch.int64, device=device
+            )
+            self.bufs.append((b, hdl, peers))
+        self.ov_loc = None
+        self.ov_mrg = None
+        self._warm = set()
+
+    def prep_shard(self, prep, r: int):
+        """Per-forward shard tables (device ops only; captured with the graph):
+        this rank's page-table slice, its group / row lengths and the global position of its
+        first key."""
+        page_table, group_lens, _, _, context_lens = prep
+        ws, dev = self.ws, self.device
+        rows = context_lens.shape[0]
+        rows_b = torch.arange(rows, device=dev) // r
+        npg = (group_lens + 63) // 64
+        pq = (npg + ws - 1) // ws
+        start_pg = (self.rank * pq).clamp(max=npg)
+        wp = (self.wsh + 63) // 64
+        ar = torch.arange(wp, device=dev, dtype=torch.int32)
+        idx = (
+            (start_pg[:, None] + ar[None, :]).clamp(max=page_table.shape[1] - 1).long()
+        )
+        pt = page_table.gather(1, idx).contiguous()
+        cap = pq * 64
+        start_tok = start_pg * 64
+        glen = torch.minimum((group_lens - start_tok).clamp(min=0), cap).int()
+        rl = torch.minimum(
+            (context_lens - start_tok[rows_b]).clamp(min=0), cap[rows_b]
+        ).int()
+        return pt, glen, rl, start_tok[rows_b].int()
+
+    def get_prep_shard(self, forward_batch, prep, r: int):
+        c = getattr(forward_batch, "_sdsa_dec_shprep", None)
+        if c is None or c[0] is not prep:
+            c = (prep, self.prep_shard(prep, r))
+            forward_batch._sdsa_dec_shprep = c
+        return c[1]
+
+    def _bufs(self):
+        if self.ov_loc is None:
+            ch = max(TOPK_CHUNK_ROWS, self.rm)
+            self.ov_loc = torch.empty(
+                ch, 4 * self.wsh, dtype=torch.int32, device=self.device
+            )
+            self.ov_mrg = torch.empty(
+                TOPK_CHUNK_ROWS, 4 * self.nc, dtype=torch.int32, device=self.device
+            )
+            self.zero_off = torch.zeros(self.rm, dtype=torch.int32, device=self.device)
+            self.mlens = torch.full(
+                (self.rm,), self.nc, dtype=torch.int32, device=self.device
+            )
+
+    def applicable(self, rows: int) -> bool:
+        return rows <= self.rm
+
+    def select(
+        self, index_q, index_keys, prep, prep_s, r: int, slot: int
+    ) -> torch.Tensor:
+        """Exact Top-K KV slots of every row (int32 ``[rows, top_k]``, -1 padded), identical
+        on every rank. ``slot`` is the layer's index into the exchange buffers."""
+        from flashinfer.sdsa import indexer_scores
+        from flashinfer.topk import get_topk_module
+
+        sel = self.sel
+        if sel.num_cached is None:
+            from flashinfer.topk import get_num_cached_for_topk
+
+            sel.num_cached = get_num_cached_for_topk(sel.device, sel.top_k)
+        _, _, group_req, offsets, _ = prep
+        pt, glen, rowlen, start_row = prep_s
+        rows, k, nc, dev = index_q.shape[0], self.k, self.nc, index_q.device
+        self._bufs()
+        scores = torch.empty(rows, self.wsh, dtype=torch.float32, device=dev)
+        indexer_scores(index_q, index_keys, pt, glen, requests=group_req, scores=scores)
+        mod = get_topk_module()
+        flat = torch.empty(rows, k, dtype=torch.int32, device=dev)
+        chunk, ncl = (
+            (rows, 1) if rows >= ONE_CHUNK_MIN_ROWS else (TOPK_CHUNK_ROWS, NUM_CLUSTERS)
+        )
+        for s in range(0, rows, chunk):
+            e = min(rows, s + chunk)
+            mod.fast_topk_clusters_exact_ragged_transform(
+                scores[s:e],
+                flat[s:e],
+                rowlen[s:e],
+                self.zero_off[s:e],
+                None,
+                self.ov_loc[: e - s],
+                k,
+                sel.num_cached,
+                ncl,
+                False,
+            )
+        b, _, peers = self.bufs[slot]
+        out = torch.empty(rows, k, dtype=torch.int32, device=dev)
+        _pack_push_kernel[(rows,)](
+            flat,
+            scores,
+            start_row,
+            peers,
+            self.wsh,
+            RANK=self.rank,
+            NR=self.ws,
+            K=k,
+            NCC=nc,
+            S_OFF=self.s_off,
+            P_OFF=self.p_off,
+            F_OFF=self.f_off,
+            BLOCK=triton.next_power_of_2(k),
+            num_warps=8,
+        )
+        _wait_all_kernel[(rows,)](
+            peers, RANK=self.rank, NR=self.ws, F_OFF=self.f_off, num_warps=1
+        )
+        cs = b[self.s_off : self.s_off + rows * nc].view(torch.float32).view(rows, nc)
+        cp = b[self.p_off : self.p_off + rows * nc].view(rows, nc)
+        midx = torch.empty(rows, k, dtype=torch.int32, device=dev)
+        for s in range(0, rows, TOPK_CHUNK_ROWS):
+            e = min(rows, s + TOPK_CHUNK_ROWS)
+            mod.fast_topk_clusters_exact_ragged_transform(
+                cs[s:e],
+                midx[s:e],
+                self.mlens[s:e],
+                self.zero_off[s:e],
+                None,
+                self.ov_mrg[: e - s],
+                k,
+                sel.num_cached,
+                NUM_CLUSTERS,
+                False,
+            )
+        _final_map_kernel[(rows,)](
+            midx,
+            cp,
+            sel.table_flat,
+            offsets,
+            out,
+            K=k,
+            NC=nc,
+            BLOCK=triton.next_power_of_2(k),
+            num_warps=8,
+        )
+        return out
+
+    def warm(self, index_q, index_keys, r: int) -> None:
+        """Eager compile of the sharded kernels once per group size (collective: all ranks
+        call it, before any graph capture)."""
+        if r in self._warm or not 1 <= r <= MAX_ROWS_PER_REQUEST:
+            return
+        self._warm.add(r)
+        sel, dev = self.sel, index_q.device
+        page_table = torch.zeros(
+            1, (sel.row_width + 63) // 64, dtype=torch.int32, device=dev
+        )
+        prep = (
+            page_table,
+            torch.full((1,), 2048, dtype=torch.int32, device=dev),
+            torch.zeros(1, dtype=torch.int32, device=dev),
+            torch.zeros(r, dtype=torch.int32, device=dev),
+            torch.full((r,), 2048, dtype=torch.int32, device=dev),
+        )
+        self.select(
+            index_q[:r].contiguous(), index_keys, prep, self.prep_shard(prep, r), r, 0
+        )
