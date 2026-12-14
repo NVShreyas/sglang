@@ -612,5 +612,9 @@ POSITIONAL_FIELD_ORDER = (
     "max_running_requests_cap",
     "enable_shortcut_fused_glue",
     "enable_shortcut_fused_glue_quant",
+    "enable_shortcut_fused_gdp_verify",
+    "enable_shortcut_decode_bundle",
+    "enable_shortcut_gated_norm_quant",
+    "enable_sdsa_fused_qkv_cast",
 )
 # fmt: on

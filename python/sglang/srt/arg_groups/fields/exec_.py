@@ -288,6 +288,22 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Nemotron Shortcut: with --enable-shortcut-fused-glue, also produce the NVFP4 activation quantization (packed values and swizzled block scales) for the next W4A4 linear inside the glue kernels, for steps of at most 1024 rows. Bit-identical to the standalone FlashInfer quantization. Needs an NVFP4 W4A4 checkpoint on SM100.",
     ] = False
+    enable_shortcut_fused_gdp_verify: A[
+        bool,
+        "Nemotron Shortcut: with --enable-shortcut-fused-glue, run the small kernels around each GDP layer's target-verify step (padded in_proj slice copies, scratch slot index kernels, state seed copy, repacking copies) as a few fused kernels, and let the convolution write dense q, k and v directly. Bit-identical to the default path.",
+    ] = False
+    enable_shortcut_decode_bundle: A[
+        bool,
+        "Nemotron Shortcut: with --enable-shortcut-fused-glue, merge each layer's closing wide-residual write with the next layer's reads into one launch for decode and verify sized steps (up to 1024 rows). With --enable-shortcut-fused-gdp-verify, the GDP gate preparation, state seed copy and output zero fill also run inside the convolution launch. Bit-identical to the unmerged path.",
+    ] = False
+    enable_shortcut_gated_norm_quant: A[
+        bool,
+        "Nemotron Shortcut: with --enable-shortcut-fused-gdp-verify and --enable-shortcut-fused-glue-quant, run the GDP gated RMSNorm and the NVFP4 activation quantization for out_proj as one kernel in target-verify steps. Bit-identical to the separate kernels.",
+    ] = False
+    enable_sdsa_fused_qkv_cast: A[
+        bool,
+        "SDSA attention with an fp8 KV cache: cast q, k and v to fp8 in one launch per layer instead of three, and build the target-verify row tables once per forward instead of once per layer. Bit-identical to the default path.",
+    ] = False
     enable_amd_monokernel: A[
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
