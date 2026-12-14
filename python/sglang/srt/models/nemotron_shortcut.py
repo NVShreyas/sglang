@@ -80,14 +80,77 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 
 logger = logging.getLogger(__name__)
 
+# Fused decode glue is used for steps of at most this many rows; larger (prefill)
+# steps keep the stock quantization.
+_QUANT_MAX_ROWS = 1024
 
-def clamped_relu2(x: torch.Tensor, clamp_value: float) -> torch.Tensor:
+
+@functools.cache
+def _fz():
+    """The fused glue kernels (Triton); imported only when enabled."""
+    from sglang.srt.models import nemotron_shortcut_fused
+
+    return nemotron_shortcut_fused
+
+
+def _glue_flags() -> tuple[bool, bool]:
+    """(fused glue, in-register NVFP4 activation quantization in the glue)."""
+    kernel = get_exec().kernel
+    glue = kernel.enable_shortcut_fused_glue
+    return glue, glue and kernel.enable_shortcut_fused_glue_quant
+
+
+def _fp4_gs(lin) -> Optional[torch.Tensor]:
+    """The activation global scale of an NVFP4 W4A4 linear that can take an in-register
+    quantized (Fp4Act) input, else None."""
+    c = lin.__dict__.get("_fp4_glue_gs", 0)
+    if isinstance(c, int):
+        from sglang.srt.layers.quantization.fp4_utils import (
+            get_fp4_gemm_runner_backend,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptFp4LinearMethod,
+        )
+
+        qm = getattr(lin, "quant_method", None)
+        ok = (
+            isinstance(qm, ModelOptFp4LinearMethod)
+            and qm.quant_mode == "w4a4"
+            and not qm.quant_config.is_awq
+            and not get_fp4_gemm_runner_backend().is_marlin()
+            and lin.input_size_per_partition % 64 == 0
+            and getattr(lin, "weights_padding_cols", 0) == 0
+        )
+        c = lin.input_scale_inv if ok else None
+        if ok:
+            lin._accepts_prequantized_fp4 = True
+        lin.__dict__["_fp4_glue_gs"] = c
+    return c
+
+
+def _quant_rows_ok(rows: int) -> bool:
+    return rows <= _QUANT_MAX_ROWS and not get_forward().sp_active
+
+
+def _fused_layers_enabled() -> bool:
+    """Fused wide-residual layer path; off under DP attention (per-rank row counts
+    differ and idle ranks have no rows)."""
+    return _glue_flags()[0] and not (
+        is_dp_attention_enabled() and get_parallel().attn_dp_size > 1
+    )
+
+
+def clamped_relu2(
+    x: torch.Tensor, clamp_value: float, fused: bool = False
+) -> torch.Tensor:
     """Soft-clamped squared ReLU, relu(c * tanh(x / c))^2, with the soft clamp
     taken in FP32 as in the reference."""
+    if fused and x.dtype == torch.bfloat16 and x.is_contiguous():
+        return _fz().clamped_relu2_fused(x, clamp_value)
     x = (clamp_value * torch.tanh(x.float() / clamp_value)).to(x.dtype)
     return torch.square(F.relu(x))
 
@@ -118,6 +181,13 @@ class NemotronShortcutWideResidualRead(nn.Module):
         read = torch.matmul(factors, _split_streams(streams, self.num_streams))
         return read.to(self.out_dtype)
 
+    def fused_coeff(self) -> torch.Tensor:
+        # Parameter-only: computed once, after the weights are loaded.
+        c = self.__dict__.get("_glue_coeff")
+        if c is None:
+            c = self.__dict__["_glue_coeff"] = _fz().read_coeff(self.logit.data)
+        return c
+
 
 class NemotronShortcutWideResidualConnection(nn.Module):
     """Branch read with its own coefficients; write Y_k = gamma_k X_k + 2 sigmoid(w_k) U."""
@@ -131,6 +201,18 @@ class NemotronShortcutWideResidualConnection(nn.Module):
         self.write_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.retention_logit = nn.Parameter(torch.empty(shape, dtype=torch.float32))
         self.out_dtype = torch.get_default_dtype()
+
+    def fused_read_coeff(self) -> torch.Tensor:
+        c = self.__dict__.get("_glue_read")
+        if c is None:
+            c = self.__dict__["_glue_read"] = _fz().read_coeff(self.read_logit.data)
+        return c
+
+    def fused_write_coeffs(self):
+        c = self.__dict__.get("_glue_write")
+        if c is None:
+            c = self.__dict__["_glue_write"] = _fz().write_coeffs(self)
+        return c
 
     def read(self, streams: torch.Tensor) -> torch.Tensor:
         factors = torch.sigmoid(self.read_logit).to(streams.dtype)
@@ -164,6 +246,7 @@ class NemotronShortcutMLP(nn.Module):
     ):
         super().__init__()
         self.clamp_value = config.activation_clamp_value
+        self.fuse_glue, self.fuse_quant = _glue_flags()
         self.up_proj = ColumnParallelLinear(
             input_size=config.hidden_size,
             output_size=intermediate_size,
@@ -186,7 +269,17 @@ class NemotronShortcutMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, _ = self.up_proj(x)
-        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value))
+        if (
+            self.fuse_quant
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and _quant_rows_ok(x.shape[0])
+            and (gs := _fp4_gs(self.down_proj)) is not None
+        ):
+            # relu2 and the NVFP4 quantization of its output in one kernel.
+            x, _ = self.down_proj(_fz().clamped_relu2_fp4(x, self.clamp_value, gs))
+            return x
+        x, _ = self.down_proj(clamped_relu2(x, self.clamp_value, self.fuse_glue))
         return x
 
 
@@ -207,6 +300,7 @@ class NemotronShortcutGDPMixer(nn.Module):
         prefix: str,
     ):
         super().__init__()
+        self.fuse_glue, _ = _glue_flags()
         n = config.gdp_num_householder
         tp_size = get_parallel().attn_tp_size
         # This rank's heads; every per-head block of in_proj and conv1d is
@@ -281,6 +375,13 @@ class NemotronShortcutGDPMixer(nn.Module):
         """g.clamp_min(-c) applied through a: the kernels form
         g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
         a <= log(expm1(c * exp(-A_log))) - dt_bias."""
+        if self.fuse_glue and a.dtype == torch.bfloat16 and a.stride(-1) == 1:
+            bound = self.__dict__.get("_glue_decay_bound")
+            if bound is None:
+                bound = self.__dict__["_glue_decay_bound"] = _fz().decay_bound(
+                    self.A_log.data, self.dt_bias.data, self.g_clamp_value
+                )
+            return _fz().clamp_decay_fused(a, bound)
         bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
         upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
         return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
@@ -433,6 +534,21 @@ def route_logit_space(
     return topk_weights, topk_ids.to(torch.int32)
 
 
+def route_logit_space_fused(
+    *,
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """route_logit_space as one kernel (the selected set is the same; the order
+    within a row is by descending score instead of unsorted)."""
+    return _fz().route_logit_topk(
+        gating_output.float().contiguous(), bias, topk, renormalize
+    )
+
+
 def _check_clamped_relu2_backend() -> None:
     """The experts' soft-clamped squared ReLU runs on FlashInfer's CuTe-DSL
     NVFP4 / MXFP8 MoE and on Triton (BF16 experts, as in the MTP head)."""
@@ -491,7 +607,8 @@ class NemotronShortcutMoE(nn.Module):
             renormalize=config.num_experts_per_tok > 1,
             scoring_func="sigmoid",
             custom_routing_function=functools.partial(
-                route_logit_space, bias=self.gate.e_score_correction_bias
+                route_logit_space_fused if _glue_flags()[0] else route_logit_space,
+                bias=self.gate.e_score_correction_bias,
             ),
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=(
@@ -600,6 +717,8 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.residual_connection = NemotronShortcutWideResidualConnection(config)
         self.is_mlp = layer_type == "mlp"
+        self.fuse_layer = _fused_layers_enabled()
+        self.fuse_quant = _glue_flags()[1]
         if self.is_mlp:
             # Local tokens: no DP gather, so the MLP shards over attention TP.
             self.mlp = NemotronShortcutMLP(
@@ -619,12 +738,41 @@ class NemotronShortcutSingleBranchLayer(nn.Module):
     ) -> torch.Tensor:
         if forward_batch.forward_mode.is_idle():
             return streams
+        if (
+            self.fuse_layer
+            and streams.dtype == torch.float32
+            and streams.is_contiguous()
+        ):
+            return self._forward_fused(streams, forward_batch)
         branch_input = self.input_layernorm(self.residual_connection.read(streams))
         if self.is_mlp:
             update = self.mlp(branch_input)
         else:
             update = self.mixer(branch_input, forward_batch)
         return self.residual_connection.write(streams, update)
+
+    def first_reads(self, rows: int):
+        """(eps, reads) of the block-entry read + RMSNorm, for `wide_step`."""
+        ln = self.input_layernorm
+        read = (self.residual_connection.fused_read_coeff(), ln.weight.data)
+        if self.fuse_quant and _quant_rows_ok(rows):
+            gs = _fp4_gs(self.mlp.up_proj if self.is_mlp else self.mixer.in_proj)
+            if gs is not None:
+                read = read + (gs, False)  # emit the NVFP4 activation, no bf16 copy
+        return ln.variance_epsilon, [read]
+
+    def _forward_fused(self, streams, forward_batch):
+        """Block-entry read+norm is one kernel, the closing write another."""
+        eps, reads = self.first_reads(streams.shape[0])
+        _, (branch_input,) = _fz().wide_step(streams, eps=eps, reads=reads)
+        if self.is_mlp:
+            update = self.mlp(branch_input)
+        else:
+            update = self.mixer(branch_input, forward_batch)
+        gamma, wgt = self.residual_connection.fused_write_coeffs()
+        write = (update.to(torch.bfloat16).contiguous(), None, gamma, wgt)
+        streams, _ = _fz().wide_step(streams, eps=eps, write=write)
+        return streams
 
 
 class ShortcutMoELayer(nn.Module):
@@ -645,6 +793,8 @@ class ShortcutMoELayer(nn.Module):
         )
         self.moe_residual_connection = NemotronShortcutWideResidualConnection(config)
         self.uses_gdp = layer_type == "shortcut_moe_gdp"
+        self.fuse_layer = _fused_layers_enabled()
+        self.fuse_quant = _glue_flags()[1]
         # Checkpoint names: `mixer` for GDP, `self_attn` for attention.
         mixer = _build_mixer(config, layer_type, layer_id, quant_config, prefix)
         if self.uses_gdp:
@@ -652,9 +802,70 @@ class ShortcutMoELayer(nn.Module):
         else:
             self.self_attn = mixer
 
+    def first_reads(self, rows: int):
+        """(eps, reads) of the routed-branch and mixer reads at block entry."""
+        mixer_read = (
+            self.mixer_residual_connection.fused_read_coeff(),
+            self.input_layernorm.weight.data,
+        )
+        if self.fuse_quant and self.uses_gdp and _quant_rows_ok(rows):
+            gs = _fp4_gs(self.mixer.in_proj)
+            if gs is not None:
+                mixer_read = mixer_read + (gs, False)
+        return self.input_layernorm.variance_epsilon, [
+            (
+                self.shortcut_read.fused_coeff(),
+                self.shortcut_input_layernorm.weight.data,
+            ),
+            mixer_read,
+        ]
+
+    def _forward_fused(self, streams, forward_batch):
+        """Three launches per layer: both entry reads, the mixer write fused with the
+        shared-branch read, and the closing write."""
+        fz = _fz()
+        eps, reads = self.first_reads(streams.shape[0])
+        _, (routed_input, mixer_input) = fz.wide_step(streams, eps=eps, reads=reads)
+        mixer = self.mixer if self.uses_gdp else self.self_attn
+        mixer_out = mixer(mixer_input, forward_batch).to(torch.bfloat16).contiguous()
+        gamma, wgt = self.mixer_residual_connection.fused_write_coeffs()
+        shared_read = (
+            self.moe_residual_connection.fused_read_coeff(),
+            self.pre_moe_layernorm.weight.data,
+        )
+        if (
+            self.fuse_quant
+            and _quant_rows_ok(streams.shape[0])
+            and self.moe.shared_experts is not None
+        ):
+            gs = _fp4_gs(self.moe.shared_experts.up_proj)
+            if gs is not None:
+                shared_read = shared_read + (gs, False)
+        streams, (shared_input,) = fz.wide_step(
+            streams,
+            eps=eps,
+            write=(mixer_out, None, gamma, wgt),
+            reads=[shared_read],
+        )
+        update = self.moe(routed_input, shared_input, forward_batch)
+        gamma, wgt = self.moe_residual_connection.fused_write_coeffs()
+        streams, _ = fz.wide_step(
+            streams,
+            eps=eps,
+            write=(update.to(torch.bfloat16).contiguous(), None, gamma, wgt),
+        )
+        return streams
+
     def forward(
         self, streams: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        if (
+            self.fuse_layer
+            and streams.dtype == torch.float32
+            and streams.is_contiguous()
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            return self._forward_fused(streams, forward_batch)
         routed_input = self.shortcut_input_layernorm(self.shortcut_read(streams))
         mixer_input = self.input_layernorm(self.mixer_residual_connection.read(streams))
         mixer = self.mixer if self.uses_gdp else self.self_attn

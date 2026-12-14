@@ -280,6 +280,14 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Enable the NVIDIA megakernel from the sgl-nvidia-mega package, or for MiniMax-M3.1 from the SGLang plugin of the MSA package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
+    enable_shortcut_fused_glue: A[
+        bool,
+        "Nemotron Shortcut: run the wide-residual glue around each layer (stream write, weighted read, RMSNorm), the MoE router top-k, the squared-ReLU activation and the GDP decay clamp as fused Triton kernels instead of about 45 small torch ops per layer. Matches the default path up to float rounding of the router weights and about one ulp in RMSNorm. Not used with attention data parallelism.",
+    ] = False
+    enable_shortcut_fused_glue_quant: A[
+        bool,
+        "Nemotron Shortcut: with --enable-shortcut-fused-glue, also produce the NVFP4 activation quantization (packed values and swizzled block scales) for the next W4A4 linear inside the glue kernels, for steps of at most 1024 rows. Bit-identical to the standalone FlashInfer quantization. Needs an NVFP4 W4A4 checkpoint on SM100.",
+    ] = False
     enable_amd_monokernel: A[
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
