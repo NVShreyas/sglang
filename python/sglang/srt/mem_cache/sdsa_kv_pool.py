@@ -51,6 +51,23 @@ SDSA_INDEX_DTYPE = torch.bfloat16
 SDSA_INDEX_PAGE = 64
 
 
+def kv_store_world() -> int:
+    """Number of attention-TP ranks the K/V cache is stored over (1 = replicated)."""
+    if get_parallel().dcp_size <= 1:
+        return 1
+    from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+    return get_attn_tp_group().world_size
+
+
+def sharded_kv_pool_size(size: int, world: int) -> int:
+    """Token slots one rank stores when the K/V of ``size`` slots is sharded by page:
+    ceil(pages / world) pages, where the pages include the pool's padding page. One more
+    page of slots (the pool's own padding) follows them as the trash page."""
+    pages = -(-(size + SDSA_INDEX_PAGE) // SDSA_INDEX_PAGE)
+    return -(-pages // world) * SDSA_INDEX_PAGE
+
+
 def idx_store_world() -> int:
     """Number of attention-TP ranks the index keys are stored over (1 = replicated)."""
     if get_parallel().dcp_size <= 1:
@@ -115,6 +132,8 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
 
     # (rank, world) when the index keys are sharded by KV slot page, else None.
     idx_shard = None
+    # (rank, world) when the K/V is sharded by KV slot page, else None.
+    kv_shard = None
 
     @staticmethod
     def sdsa_bytes_per_token(*, index_head_dim: int, num_layers: int) -> int:
@@ -150,8 +169,26 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         # super().__init__ sizes mem_usage through the overridden
         # get_kv_size_bytes, so the index buffers need a placeholder first.
         self.sdsa_index_k_buffer_pool: list[torch.Tensor] = []
+        # (rank, world) when K/V is sharded by KV slot page, else None. Pages are owned
+        # page % world and stored at local page page // world.
+        self.kv_shard = None
+        kv_size = size
+        if kv_store_world() > 1:
+            if post_capture_active:
+                raise ValueError(
+                    "--dcp-size > 1 needs a KV pool that is not sized after graph "
+                    "capture."
+                )
+            from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+            grp = get_attn_tp_group()
+            self.kv_shard = (grp.rank_in_group, grp.world_size)
+            # The pool's own padding page, after kv_size, is the trash page that absorbs
+            # the writes of tokens another rank owns.
+            kv_size = sharded_kv_pool_size(size, grp.world_size)
+            self.kv_trash_slot = kv_size
         super().__init__(
-            size=size,
+            size=kv_size,
             dtype=dtype,
             page_size=page_size,
             head_num=head_num,
@@ -167,6 +204,8 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
             quant_method=quant_method,
             post_capture_active=post_capture_active,
         )
+        # The slot space of the allocator; sharded K/V buffers hold kv_size (+ trash) slots.
+        self.size = size
         self.sdsa_index_head_dim = sdsa_index_head_dim
         # Same slot space as the KV buffers (slot 0 is the padding slot).
         num_slots = size + page_size
@@ -216,6 +255,41 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         self.sdsa_index_k_buffer_pool = list(self.sdsa_index_k_flat.unbind(0))
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
+        if self.kv_shard is not None:
+            # The host mirror is whole: it is sized, and indexed, by the allocator's slots.
+            kv_pool = self.full_kv_pool
+            kv_pool.kv_shard = self.kv_shard
+            kv_pool.host_capacity_tokens = size
+            kv_pool.host_capacity_bytes = (
+                sum(kv_pool.get_kv_size_bytes()) * (self.kv_shard[1])
+            )
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        # The copy is indexed by global slots, which are other ranks' pages here.
+        if self.kv_shard is not None:
+            raise NotImplementedError(
+                "Retraction CPU backup is not supported with sharded K/V storage."
+            )
+        return super().get_cpu_copy(indices, mamba_indices, req_pool_index)
+
+    def load_cpu_copy(
+        self, cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        if self.kv_shard is not None:
+            raise NotImplementedError(
+                "Retraction CPU backup is not supported with sharded K/V storage."
+            )
+        return super().load_cpu_copy(cache_cpu, indices, mamba_indices, req_pool_index)
+
+    def kv_local_loc(self, loc: torch.Tensor) -> torch.Tensor:
+        """Sharded K/V: global KV slots to this rank's local slots; the slots of pages
+        another rank owns go to the trash page."""
+        rank, world = self.kv_shard
+        loc = loc.long()
+        page = loc // SDSA_INDEX_PAGE
+        offset = loc % SDSA_INDEX_PAGE
+        local = (page // world) * SDSA_INDEX_PAGE + offset
+        return torch.where(page % world == rank, local, self.kv_trash_slot + offset)
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         # Full KV is supplied by full_kv_pool. The index keys ride its slots and

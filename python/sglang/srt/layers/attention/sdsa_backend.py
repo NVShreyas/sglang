@@ -30,6 +30,7 @@ program); extend runs the dense TRT-LLM path unless some row sees more keys.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -94,6 +95,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
     decode_select = None
     sharded_select_enabled = False
     sharded_indexer = None
+    sharded_kv = False
+    sharded_kv_exchange = None
     prefill_select_enabled = False
     prefill_select = None
     prefill_plan = None
@@ -139,6 +142,19 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.prefill_select_enabled = (
             envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_PREFILL_SELECT.get()
         )
+        # Sharded K/V: attention runs on the owned tokens of each rank and the partial
+        # outputs are combined (sdsa_dcp.py).
+        self.sharded_kv = pool.kv_shard is not None
+        if self.sharded_kv:
+            from sglang.srt.layers.attention.sdsa_dcp import HEAD_DIM, HEADS_PER_RANK
+
+            heads = model_config.get_num_attention_heads(get_parallel().attn_tp_size)
+            if heads != HEADS_PER_RANK or model_config.head_dim != HEAD_DIM:
+                raise NotImplementedError(
+                    "--dcp-size > 1 supports "
+                    f"{HEADS_PER_RANK} query heads of dimension {HEAD_DIM} per rank, "
+                    f"got {heads} of dimension {model_config.head_dim}."
+                )
 
     # ------------------------------------------------------------------
     # Metadata
@@ -152,7 +168,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if not mode.is_extend() or mode.is_target_verify():
             return
         max_len = max(forward_batch.seq_lens_cpu.tolist(), default=0)
-        self.extend_is_sparse = max_len > self.index_topk
+        # With sharded K/V the dense path would read tokens no rank holds, so extend is
+        # always sparse (exact for short contexts too).
+        self.extend_is_sparse = max_len > self.index_topk or self.sharded_kv
         if self.extend_is_sparse:
             self.extend_rows = self._extend_rows(forward_batch)
             if self.prefill_select_enabled and self.index_pool.idx_shard is None:
@@ -282,14 +300,17 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
         # The current tokens are causal keys of their own rows: write them first.
+        write_loc = KVWriteLoc.for_batch(
+            forward_batch,
+            window_locs=window_write_locs(
+                self.runner_ids, self.forward_metadata.swa_out_cache_loc
+            ),
+        )
+        if self.sharded_kv:
+            write_loc = self._local_write_loc(forward_batch, write_loc)
         self.kv_layers.layer(layer.layer_id).store(
             layer,
-            KVWriteLoc.for_batch(
-                forward_batch,
-                window_locs=window_write_locs(
-                    self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                ),
-            ),
+            write_loc,
             k,
             v,
             *self._kv_write_scales(layer),
@@ -297,6 +318,75 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.index_pool.set_index_k_buffer(
             layer.layer_id, forward_batch.out_cache_loc, index_k
         )
+
+    def _local_write_loc(self, forward_batch, write_loc: KVWriteLoc) -> KVWriteLoc:
+        """Sharded K/V: the local slot of every token (tokens of other ranks' pages go
+        to the trash page), built once per forward and shared by the layers. The key
+        follows the tensor identity, so a graph capture never reuses an eager result."""
+        loc = forward_batch.out_cache_loc
+        key = (
+            torch.cuda.is_current_stream_capturing(),
+            loc.data_ptr(),
+            loc._version,
+            loc.shape[0],
+        )
+        cached = getattr(forward_batch, "_sdsa_local_loc", None)
+        if cached is None or cached[0] != key:
+            cached = (key, self.index_pool.kv_local_loc(loc).contiguous())
+            forward_batch._sdsa_local_loc = cached
+        return dataclasses.replace(write_loc, loc=cached[1])
+
+    @staticmethod
+    def _check_sharded_kv_dtypes(q: torch.Tensor, out_dtype: torch.dtype) -> None:
+        if q.dtype != torch.float8_e4m3fn or out_dtype != torch.bfloat16:
+            raise NotImplementedError(
+                "Sharded K/V storage needs an FP8 KV cache and BF16 activations."
+            )
+
+    def _get_sharded_kv_exchange(self, create: bool):
+        if self.sharded_kv_exchange is None and create:
+            from sglang.srt.layers.attention.sdsa_decode_select import SHARDED_MAX_ROWS
+            from sglang.srt.layers.attention.sdsa_dcp import DcpExchange
+
+            grp = get_attn_tp_group()
+            self.sharded_kv_exchange = DcpExchange(
+                grp.device_group,
+                grp.rank_in_group,
+                grp.world_size,
+                len(self.index_pool.sdsa_index_k_buffer_pool),
+                self.index_topk,
+                self.workspace_buffer.device,
+                SHARDED_MAX_ROWS,
+            )
+        return self.sharded_kv_exchange
+
+    def _sharded_kv_call(self, kv_cache, bmm1_scale, bmm2_scale):
+        """The sparse decode over this rank's K/V for all heads, with the log-sum-exp."""
+        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
+
+        topk = self.index_topk
+
+        def call(q_all, block_tables, seq_lens, out, lse):
+            trtllm_batch_decode_with_kv_cache(
+                query=q_all,
+                kv_cache=kv_cache,
+                workspace_buffer=self.workspace_buffer,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=topk,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                out_dtype=torch.bfloat16,
+                kv_layout="HND",
+                backend="trtllm-gen",
+                uses_shared_paged_kv_idx=False,
+                sparse_top_k=topk,
+                return_lse=True,
+                out=out,
+                lse=lse,
+            )
+
+        return call
 
     def _stage_index_keys(self, layer, forward_batch, page_table, dim):
         """Sharded index-key storage, eager only: stage every page of every request of the
@@ -378,10 +468,31 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if shidx is not None and not capturing and batch > 0 and num_rows % batch == 0:
             if index_q.dtype == torch.bfloat16 and index_q.is_contiguous():
                 shidx.warm(index_q, index_keys, num_rows // batch)
+        if self.sharded_kv and not capturing and batch > 0 and num_rows % batch == 0:
+            # Collective: the exchange arenas and kernel compile, before any graph
+            # capture (all ranks take this path together).
+            self._get_sharded_kv_exchange(create=True).warm()
         if not sel.applicable(index_q, index_keys, num_rows, batch, forward_batch):
             return None
         r = num_rows // batch
         prep = sel.get_prep(forward_batch, rows, r)
+        exchange = None
+        if self.sharded_kv:
+            if shidx is None or not shidx.applicable(num_rows):
+                if capturing:
+                    raise RuntimeError(
+                        "Sharded K/V storage needs the sharded select inside a CUDA graph."
+                    )
+                return None  # eager generic path: staged keys and the NCCL combine
+            exchange = self._get_sharded_kv_exchange(create=False)
+            if exchange is None:
+                raise RuntimeError(
+                    "Sharded K/V storage: the exchange buffers were not created before this call."
+                )
+            self._check_sharded_kv_dtypes(q, out_dtype)
+            exchange.push_q(
+                q, self.index_pool._transfer_full_attention_id(layer.layer_id)
+            )
         if shidx is not None and shidx.applicable(num_rows):
             slots = shidx.select(
                 index_q,
@@ -397,6 +508,13 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             slots = sel.select(index_q, index_keys, prep, r)
         topk = self.index_topk
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
+        if exchange is not None:
+            return exchange.attend(
+                num_rows,
+                slots,
+                self.index_pool._transfer_full_attention_id(layer.layer_id),
+                self._sharded_kv_call(kv_cache, bmm1_scale, bmm2_scale),
+            )
         o = trtllm_batch_decode_with_kv_cache(
             query=q,
             kv_cache=kv_cache,
@@ -477,6 +595,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             num_rows, num_heads * head_dim, dtype=out_dtype, device=q.device
         )
         chunk = max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * self.score_width)))
+        exchange, exchange_state = None, None
         for start in range(0, num_rows, chunk):
             end = min(num_rows, start + chunk)
             requests = rows.requests[start:end]
@@ -507,6 +626,21 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                     ),
                     dsa_graph_safe=True,
                 )
+            if self.sharded_kv:
+                # Eager: one q all_gather per layer, the owned tokens per chunk, one
+                # (o, lse) exchange and combine at the end.
+                self._check_sharded_kv_dtypes(q, out_dtype)
+                exchange = self._get_sharded_kv_exchange(create=True)
+                if exchange_state is None:
+                    exchange_state = exchange.eager_begin(q)
+                exchange.eager_chunk(
+                    exchange_state,
+                    start,
+                    end,
+                    slots,
+                    self._sharded_kv_call(kv_cache, bmm1_scale, bmm2_scale),
+                )
+                continue
             o = trtllm_batch_decode_with_kv_cache(
                 query=q[start:end],
                 kv_cache=kv_cache,
@@ -523,4 +657,6 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 sparse_top_k=topk,
             )
             out[start:end] = o.reshape(end - start, -1)
+        if exchange_state is not None:
+            return exchange.eager_end(exchange_state)
         return out

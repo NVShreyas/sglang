@@ -132,18 +132,26 @@ def _device_capacity_tokens(pool) -> int:
 
 
 def _mha_host_inputs(pool, info, drafts=()):
-    return (
-        get_mha_host_pool_cls(info),
-        dict(
-            device_capacity_tokens=_device_capacity_tokens(pool),
-            start_layer=pool.start_layer,
-            end_layer=pool.end_layer,
-            draft_buffer_infos=tuple(
-                draft.get_device_pool_infos()[0].buffer_info for draft in drafts
-            ),
-            write_back_staging=pool.hicache_write_back_staging,
+    host_cls = get_mha_host_pool_cls(info)
+    kwargs = dict(
+        device_capacity_tokens=_device_capacity_tokens(pool),
+        start_layer=pool.start_layer,
+        end_layer=pool.end_layer,
+        draft_buffer_infos=tuple(
+            draft.get_device_pool_infos()[0].buffer_info for draft in drafts
         ),
+        write_back_staging=pool.hicache_write_back_staging,
     )
+    shard = getattr(pool, "kv_shard", None)
+    if shard is not None:
+        # SDSA K/V sharded over the attention-TP ranks: each rank moves only its pages.
+        from sglang.srt.mem_cache.pool_host.sdsa_sharded_kv_host import (
+            make_sharded_kv_host_cls,
+        )
+
+        host_cls = make_sharded_kv_host_cls(host_cls)
+        kwargs["shard"] = shard
+    return host_cls, kwargs
 
 
 def build_kv_host_pool(
@@ -1552,6 +1560,9 @@ def build_hybrid_mamba_stack(
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
+        if getattr(kv_pool, "kv_shard", None) is not None:
+            # The host mirror is whole while the device K/V is sharded.
+            kv_bytes *= kv_pool.kv_shard[1]
         kv_host_size *= kv_bytes / (kv_bytes + index_bytes)
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,

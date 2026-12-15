@@ -178,6 +178,7 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
         uses_compressed_kv_attention,
         uses_kda_attention,
     )
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import shards_kv_over_dcp
     from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 
     rules = [
@@ -209,10 +210,12 @@ def disable_breakable_cudagraph_if_incompatible(server_args: Any):
                 and not supports_prefill_cp_bcg(server_args)
             ),
         ),
-        # Capture builds a dummy extend forward with attn_dcp_metadata=None.
+        # Capture builds a dummy extend forward with attn_dcp_metadata=None. A model
+        # that shards over the attention-TP group itself (Nemotron Shortcut) does
+        # not read that metadata.
         (
             "decode context parallel (dcp_size > 1)",
-            lambda: cfg.dcp_size > 1,
+            lambda: cfg.dcp_size > 1 and not shards_kv_over_dcp(server_args),
         ),
         # TBO capture is unsupported.
         (

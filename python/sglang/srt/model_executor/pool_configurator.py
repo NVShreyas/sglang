@@ -498,6 +498,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     )
                     self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
 
+        # Sharded K/V storage: a rank holds 1/world of the target's K/V bytes. The draft
+        # share above was priced from the replicated cell and stays whole.
+        if not kvc.is_draft_worker:
+            self._cell_size -= self._sharded_kv_savings(kvc, num_layers)
+
         # DFLASH/DSPARK: the draft's per-token KV cost can differ from the target's
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
         if _charges_dflash_draft_kv_per_token(kvc):
@@ -770,6 +775,24 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hf_config=model_config.hf_config, num_layers=num_layers
         )
         return cell_size
+
+    @staticmethod
+    def _sharded_kv_savings(kvc: KVCacheConfigurator, num_layers: int) -> int:
+        """Bytes per token a rank does not store of the target's K/V when it is sharded
+        over the attention-TP ranks (--dcp-size > 1)."""
+        from sglang.srt.mem_cache.sdsa_kv_pool import kv_store_world
+
+        world = kv_store_world()
+        if world == 1 or num_layers == 0:
+            return 0
+        model_config = kvc.model_config
+        kv_bytes = (
+            model_config.get_num_kv_heads(get_parallel().attn_tp_size, 1)
+            * (model_config.head_dim + model_config.v_head_dim)
+            * num_layers
+            * torch._utils._element_size(kvc.kv_cache_dtype)
+        )
+        return kv_bytes - kv_bytes // world
 
     @staticmethod
     def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:

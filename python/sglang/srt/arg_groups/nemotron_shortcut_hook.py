@@ -14,6 +14,11 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
+# Largest attention-TP group of the sharded attention exchange, and the KV page
+# the K/V cache is sharded by (one SDSA index-key page).
+MAX_DCP_SIZE = 4
+SDSA_PAGE_SIZE = 64
+
 _NVFP4_QUANTIZATIONS = ("modelopt_fp4", "modelopt_mixed")
 _CUTEDSL_QUANTIZATIONS = (*_NVFP4_QUANTIZATIONS, "mxfp8")
 
@@ -70,6 +75,7 @@ def validate_dcp_launch(
     enable_hisparse: bool,
     decode_select: bool,
     sdsa: bool,
+    page_size: int,
 ) -> None:
     """Startup checks for ``--dcp-size > 1`` on Nemotron Shortcut."""
     if dcp_size <= 1:
@@ -90,6 +96,16 @@ def validate_dcp_launch(
         raise ValueError(
             f"--dcp-size {dcp_size} must be a power of two (2, 4 or 8) for "
             "Nemotron Shortcut."
+        )
+    if dcp_size > MAX_DCP_SIZE:
+        raise ValueError(
+            f"--dcp-size {dcp_size} is above {MAX_DCP_SIZE}, the largest group the "
+            "sharded attention exchange supports."
+        )
+    if page_size != SDSA_PAGE_SIZE:
+        raise ValueError(
+            f"--dcp-size > 1 needs --page-size {SDSA_PAGE_SIZE} for Nemotron "
+            f"Shortcut (got {page_size}): the K/V cache is sharded by page."
         )
     if attn_dp_size != 1:
         raise ValueError(
@@ -132,6 +148,7 @@ def check_nemotron_shortcut_server_args(server_args: Any) -> None:
         enable_hisparse=cfg.enable_hisparse,
         decode_select=envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get(),
         sdsa=sdsa_index_head_dim(hf_config) is not None,
+        page_size=cfg.page_size,
     )
 
 

@@ -19,6 +19,7 @@ OK = dict(
     enable_hisparse=False,
     decode_select=True,
     sdsa=True,
+    page_size=64,
 )
 
 
@@ -37,6 +38,8 @@ class TestValidateDcpLaunch(CustomTestCase):
             (dict(attn_tp_size=8), "must equal the attention-TP size"),
             (dict(dcp_size=2), "must equal the attention-TP size"),
             (dict(dcp_size=3, attn_tp_size=3), "power of two"),
+            (dict(dcp_size=8, attn_tp_size=8), "largest group"),
+            (dict(page_size=128), "--page-size 64"),
             (dict(attn_dp_size=2), "attention data parallelism"),
             (dict(disaggregation_mode="decode"), "PD disaggregation"),
             (dict(enable_hisparse=True), "hisparse"),
