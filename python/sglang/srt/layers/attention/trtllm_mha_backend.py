@@ -1875,14 +1875,23 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             v = None
         else:
             if save_kv_cache and k is not None:
+                write_loc = KVWriteLoc.for_batch(
+                    forward_batch,
+                    window_locs=window_write_locs(
+                        self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                    ),
+                )
+                if self._sharded_draft_pool is not None:
+                    # Only the owner of a page writes a real slot.
+                    write_loc = dataclasses.replace(
+                        write_loc,
+                        loc=self._sharded_draft_pool.kv_local_loc(
+                            write_loc.loc
+                        ).contiguous(),
+                    )
                 self.kv_layers.layer(layer.layer_id).store(
                     layer,
-                    KVWriteLoc.for_batch(
-                        forward_batch,
-                        window_locs=window_write_locs(
-                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                        ),
-                    ),
+                    write_loc,
                     k,
                     v,
                     *self._kv_write_scales(layer),
@@ -1923,6 +1932,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         attention_sink = kwargs.get("sinks", None)
 
         page_table = self._get_layer_page_table(layer, forward_batch)
+        if self._sharded_draft_pool is not None:
+            # One query row per request on this rank's owned pages, then the (o, lse)
+            # exchange; cache_seqlens already counts the new token.
+            return self._sharded_draft_rows(
+                q, kv_cache, page_table, bmm1_scale, bmm2_scale, layer
+            )
         native_out = (
             self._nvfp4_output_view(q)
             if self.decode_uses_native_fp4 and not self.is_xqa_impl

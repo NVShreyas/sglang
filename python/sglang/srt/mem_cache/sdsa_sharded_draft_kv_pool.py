@@ -17,7 +17,8 @@ The draft's one dense attention layer keeps K/V only for the KV-slot pages the r
 owns go to a trash page), the rule ``SdsaTokenToKVPool`` uses for the target layers.
 Reads:
 
-* Draft rows with one query token each (``draft_extend_v2``, one row per accepted token):
+* Draft rows with one query token each (``draft_extend_v2`` rows, and the decode steps of
+  a multi-step draft, one row per request):
   the dense decode kernel on the owned pages, then the (o, lse) exchange and combine of
   the target layers (``DcpExchange.attend_dense``, an arena of its own).
 * Draft prefill extends (eager): the pages of the whole batch are gathered from their
