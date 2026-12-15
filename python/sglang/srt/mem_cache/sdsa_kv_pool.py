@@ -18,6 +18,13 @@ tree. With a KV page of 64 tokens the cache reads as FlashInfer SDSA's
 ``[pages, 64, index_head_dim]`` key layout. HiCache offload carries the keys as
 an INDEXER sidecar of the KV host pool, one 64-key page row per KV page. PD
 transfer does not (create_sdsa_backend rejects it).
+
+With ``--dcp-size > 1`` the keys are stored sharded over the
+attention-TP ranks: rank r owns the key pages with ``page % world == r`` and keeps
+them at local page ``page // world`` of a symmetric-memory buffer (plus one trash
+page that absorbs the writes of keys another rank owns), so a rank holds 1/world of
+the index keys. The sharded select reads only the owner's pages; the generic path
+gathers the pages it needs from their owners (``gather_index_pages``).
 """
 
 from __future__ import annotations
@@ -26,6 +33,8 @@ from contextlib import nullcontext
 from typing import List, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.device_pool_info import (
@@ -35,18 +44,84 @@ from sglang.srt.mem_cache.device_pool_info import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+from sglang.srt.runtime_context import get_parallel
 
 SDSA_INDEX_DTYPE = torch.bfloat16
 # FlashInfer's SDSA indexer reads keys in pages of 64.
 SDSA_INDEX_PAGE = 64
 
 
+def idx_store_world() -> int:
+    """Number of attention-TP ranks the index keys are stored over (1 = replicated)."""
+    if get_parallel().dcp_size <= 1:
+        return 1
+    from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+    return get_attn_tp_group().world_size
+
+
+@triton.jit
+def _store_keys_kernel(
+    buf,
+    src,
+    loc,
+    trash,
+    RANK: tl.constexpr,
+    WORLD: tl.constexpr,
+    PAGE: tl.constexpr,
+    DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One program per token: write its key to the local page if this rank owns the KV
+    slot's page, else to the trash page."""
+    r = tl.program_id(0)
+    slot = tl.load(loc + r).to(tl.int64)
+    pg = slot // PAGE
+    off = slot % PAGE
+    own = (pg % WORLD) == RANK
+    dst = tl.where(own, (pg // WORLD) * PAGE + off, trash + off)
+    c = tl.arange(0, BLOCK)
+    m = c < DIM
+    v = tl.load(src + r * DIM + c, mask=m)
+    tl.store(buf + dst * DIM + c, v, mask=m)
+
+
+@triton.jit
+def _gather_pages_kernel(
+    src_pages,
+    peers,
+    out,
+    layer_off,
+    WORLD: tl.constexpr,
+    PAGE_ELEMS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # One program per staged page: read the 64 keys of KV slot page `src_pages[i]`
+    # from the rank that owns it.
+    i = tl.program_id(0)
+    pg = tl.load(src_pages + i).to(tl.int64)
+    base = tl.load(peers + pg % WORLD)
+    ptr = (base + layer_off + (pg // WORLD) * (PAGE_ELEMS * 2)).to(
+        tl.pointer_type(tl.bfloat16)
+    )
+    offs = tl.arange(0, BLOCK)
+    for s in tl.static_range(PAGE_ELEMS // BLOCK):
+        v = tl.load(ptr + s * BLOCK + offs)
+        tl.store(out + i.to(tl.int64) * PAGE_ELEMS + s * BLOCK + offs, v)
+
+
 class SdsaTokenToKVPool(HybridLinearKVPool):
     """Hybrid full/linear KV pool plus a per-slot SDSA index-key cache."""
 
+    # (rank, world) when the index keys are sharded by KV slot page, else None.
+    idx_shard = None
+
     @staticmethod
     def sdsa_bytes_per_token(*, index_head_dim: int, num_layers: int) -> int:
-        return index_head_dim * SDSA_INDEX_DTYPE.itemsize * num_layers
+        # Sharded storage: a rank keeps 1/world of the keys (pool sizing sees per-rank bytes).
+        return (
+            index_head_dim * SDSA_INDEX_DTYPE.itemsize * num_layers // idx_store_world()
+        )
 
     def __init__(
         self,
@@ -95,6 +170,18 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         self.sdsa_index_head_dim = sdsa_index_head_dim
         # Same slot space as the KV buffers (slot 0 is the padding slot).
         num_slots = size + page_size
+        # (rank, world) when the keys are sharded by KV slot page, else None.
+        self.idx_shard = None
+        n_buf_slots = num_slots
+        if idx_store_world() > 1:
+            from sglang.srt.distributed.parallel_state import get_attn_tp_group
+
+            grp = get_attn_tp_group()
+            self.idx_shard = (grp.rank_in_group, grp.world_size)
+            self._idx_group = grp.device_group
+            pages = -(-num_slots // SDSA_INDEX_PAGE)
+            # +1: the trash page that absorbs the writes of keys another rank owns.
+            n_buf_slots = (-(-pages // grp.world_size) + 1) * SDSA_INDEX_PAGE
         allocation_pool = self.full_kv_pool
         with (
             allocation_pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
@@ -104,11 +191,28 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
                 else nullcontext()
             ),
         ):
-            self.sdsa_index_k_flat = torch.zeros(
-                (len(full_attention_layer_ids), num_slots, sdsa_index_head_dim),
-                dtype=SDSA_INDEX_DTYPE,
-                device=device,
-            )
+            shape = (len(full_attention_layer_ids), n_buf_slots, sdsa_index_head_dim)
+            if self.idx_shard is None:
+                self.sdsa_index_k_flat = torch.zeros(
+                    shape, dtype=SDSA_INDEX_DTYPE, device=device
+                )
+            else:
+                # Symmetric memory: other ranks' pages are read with plain P2P loads.
+                import torch.distributed._symmetric_memory as symm_mem
+
+                self.sdsa_index_k_flat = symm_mem.empty(
+                    *shape, dtype=SDSA_INDEX_DTYPE, device=device
+                )
+                self.sdsa_index_k_flat.zero_()
+                hdl = symm_mem.rendezvous(self.sdsa_index_k_flat, group=self._idx_group)
+                self._idx_hdl = hdl
+                self.idx_peers = torch.tensor(
+                    list(hdl.buffer_ptrs), dtype=torch.int64, device=device
+                )
+                self.idx_layer_stride_bytes = (
+                    n_buf_slots * sdsa_index_head_dim * SDSA_INDEX_DTYPE.itemsize
+                )
+                self.idx_trash_slot = n_buf_slots - SDSA_INDEX_PAGE
         self.sdsa_index_k_buffer_pool = list(self.sdsa_index_k_flat.unbind(0))
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB
@@ -125,10 +229,34 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
                     page_size=self.page_size,
                     compress_ratio=1,
                     key_layout=IndexKeyLayout.KEY_ROWS,
-                    buffers=tuple(b.unsqueeze(1) for b in self.sdsa_index_k_buffer_pool),
+                    buffers=tuple(
+                        b.unsqueeze(1) for b in self.sdsa_index_k_buffer_pool
+                    ),
                 ),
             ),
         )
+
+    def gather_index_pages(
+        self, layer_id: int, src_pages: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        """Sharded storage: ``out[i]`` = the 64 keys of KV slot page ``src_pages[i]`` (int32
+        global page ids), read P2P from the owner. Collective (barrier): every rank must call
+        it for the same layer, after its own writes of that layer."""
+        self._wait_for_layer(layer_id)
+        idx = self._transfer_full_attention_id(layer_id)
+        self._idx_hdl.barrier()
+        n = src_pages.numel()
+        if n:
+            _gather_pages_kernel[(n,)](
+                src_pages,
+                self.idx_peers,
+                out,
+                idx * self.idx_layer_stride_bytes,
+                WORLD=self.idx_shard[1],
+                PAGE_ELEMS=SDSA_INDEX_PAGE * self.sdsa_index_head_dim,
+                BLOCK=2048,
+                num_warps=4,
+            )
 
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         """``[num_slots, index_head_dim]``, indexed by KV slot."""
@@ -141,6 +269,36 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         buffer = self.sdsa_index_k_buffer_pool[
             self._transfer_full_attention_id(layer_id)
         ]
+        if self.idx_shard is not None:
+            rank, world = self.idx_shard
+            if (
+                index_k.dtype == buffer.dtype
+                and index_k.is_contiguous()
+                and loc.is_contiguous()
+                and index_k.numel() == loc.numel() * buffer.shape[-1]
+            ):
+                dim = buffer.shape[-1]
+                _store_keys_kernel[(loc.numel(),)](
+                    buffer,
+                    index_k,
+                    loc,
+                    int(self.idx_trash_slot),
+                    RANK=rank,
+                    WORLD=world,
+                    PAGE=SDSA_INDEX_PAGE,
+                    DIM=dim,
+                    BLOCK=triton.next_power_of_2(dim),
+                    num_warps=1,
+                )
+                return
+            loc = loc.long()
+            pg = loc // SDSA_INDEX_PAGE
+            local = (pg // world) * SDSA_INDEX_PAGE + loc % SDSA_INDEX_PAGE
+            loc = torch.where(
+                (pg % world) == rank, local, self.idx_trash_slot + loc % SDSA_INDEX_PAGE
+            )
+            buffer[loc] = index_k.to(buffer.dtype)
+            return
         buffer[loc.long()] = index_k.to(buffer.dtype)
 
     def get_kv_size_bytes(self):

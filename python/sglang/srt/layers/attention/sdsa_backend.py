@@ -47,6 +47,10 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
+# Cap of the per-forward staging buffer that gathers a batch's index keys from their
+# owner ranks (sharded index-key storage, generic path); arbitrary.
+_IDX_STAGE_MAX_BYTES = 5 << 30
+
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
 
@@ -255,6 +259,40 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             layer.layer_id, forward_batch.out_cache_loc, index_k
         )
 
+    def _stage_index_keys(self, layer, forward_batch, page_table, dim):
+        """Sharded index-key storage, eager only: stage every page of every request of the
+        batch (request-major order) in one ``[N, 64, dim]`` buffer, gathered P2P from the
+        owner ranks, plus the page table remapped onto it. The table and buffer are built
+        once per forward; the gather runs per layer, after the owners wrote its keys."""
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "sharded index-key storage: the generic select path cannot run under graph capture"
+            )
+        c = getattr(forward_batch, "_sdsa_idx_stage", None)
+        if c is None:
+            dev = page_table.device
+            # Verify rows can reach a few keys past seq_lens.
+            npg = (
+                forward_batch.seq_lens.to(torch.int64) + 8 + SDSA_INDEX_PAGE - 1
+            ) // SDSA_INDEX_PAGE
+            valid = (
+                torch.arange(page_table.shape[1], device=dev)[None, :] < npg[:, None]
+            )
+            src = page_table[valid].to(torch.int32).contiguous()
+            n = src.numel()
+            if n * SDSA_INDEX_PAGE * dim * 2 > _IDX_STAGE_MAX_BYTES:
+                raise RuntimeError(
+                    f"sharded index-key staging needs {n} pages, over the "
+                    f"{_IDX_STAGE_MAX_BYTES} B cap"
+                )
+            staged = torch.zeros_like(page_table)
+            staged[valid] = torch.arange(n, dtype=page_table.dtype, device=dev)
+            buf = torch.empty(n, SDSA_INDEX_PAGE, dim, dtype=torch.bfloat16, device=dev)
+            c = forward_batch._sdsa_idx_stage = (src, staged, buf)
+        src, staged, buf = c
+        self.index_pool.gather_index_pages(layer.layer_id, src, buf)
+        return buf, staged
+
     def _get_sharded_indexer(self, sel, create: bool):
         """Rank-sharded scorer; None unless enabled and the attention-TP group has more
         than one rank."""
@@ -274,6 +312,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                     grp.world_size,
                     len(self.index_pool.sdsa_index_k_buffer_pool),
                     sel.device,
+                    store=self.index_pool.idx_shard is not None,
                 )
         return self.sharded_indexer
 
@@ -313,6 +352,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 r,
                 self.index_pool._transfer_full_attention_id(layer.layer_id),
             )
+        elif self.index_pool.idx_shard is not None:
+            return None  # eager only: the generic path stages the keys
         else:
             slots = sel.select(index_q, index_keys, prep, r)
         topk = self.index_topk
@@ -374,6 +415,11 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
             // SDSA_INDEX_PAGE
         )
+        if self.index_pool.idx_shard is not None:
+            # Keys are stored sharded: gather the request pages from their owner ranks.
+            index_keys, page_table = self._stage_index_keys(
+                layer, forward_batch, page_table, index_q.shape[-1]
+            )
         topk = self.index_topk
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
 

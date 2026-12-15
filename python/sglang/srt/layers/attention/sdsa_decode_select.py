@@ -289,6 +289,8 @@ def _pack_push_kernel(
     start,
     peers,
     ld_s,
+    rpr,
+    wp,
     RANK: tl.constexpr,
     NR: tl.constexpr,
     K: tl.constexpr,
@@ -297,17 +299,24 @@ def _pack_push_kernel(
     P_OFF: tl.constexpr,
     F_OFF: tl.constexpr,
     BLOCK: tl.constexpr,
+    STORE: tl.constexpr,
 ):
     """One CTA per row: gather the local Top-K scores, convert the local positions to global
     ones (``start`` = first global key of this rank's shard of the row), write both into slot
-    RANK of every peer's receive buffer, then release the (row, RANK) flag on every peer."""
+    RANK of every peer's receive buffer, then release the (row, RANK) flag on every peer.
+    With sharded key storage (STORE) ``start`` is instead the global slot base of each page
+    this rank owns (``wp`` per request, ``rpr`` rows per request) and the payload is the KV slot."""
     row = tl.program_id(0)
     j = tl.arange(0, BLOCK)
     m = j < K
     idx = tl.load(flat + row * K + j, mask=m, other=-1)
     ok = m & (idx >= 0)
     sc = tl.load(scores + row.to(tl.int64) * ld_s + idx, mask=ok, other=float("-inf"))
-    gp = tl.where(ok, tl.load(start + row) + idx, -1)
+    if STORE:
+        sb = tl.load(start + (row // rpr) * wp + (idx >> 6), mask=ok, other=-1)
+        gp = tl.where(ok & (sb >= 0), sb + (idx & 63), -1)
+    else:
+        gp = tl.where(ok, tl.load(start + row) + idx, -1)
     sci = sc.to(tl.int32, bitcast=True)
     for r in tl.static_range(NR):
         pb = tl.load(peers + r).to(tl.pointer_type(tl.int32))
@@ -340,6 +349,7 @@ def _final_map_kernel(
     K: tl.constexpr,
     NC: tl.constexpr,
     BLOCK: tl.constexpr,
+    STORE: tl.constexpr,
 ):
     """One CTA per row. Maps merged candidate -> KV slot and COMPACTS the valid slots to the
     front (-1 padded): rows with fewer than K keys must list their keys first, the attention
@@ -351,11 +361,77 @@ def _final_map_kernel(
     ok = m & (ci >= 0)
     p = tl.load(cp + row * NC + ci, mask=ok, other=-1)
     ok = ok & (p >= 0)
-    v = tl.load(table + tl.load(off + row) + p, mask=ok, other=-1)
+    if STORE:
+        v = p  # the candidate already carries its KV slot
+    else:
+        v = tl.load(table + tl.load(off + row) + p, mask=ok, other=-1)
     tl.store(out + row * K + j, tl.full([BLOCK], -1, tl.int32), mask=m)
     _bar()
     pos = tl.cumsum(ok.to(tl.int32), axis=0) - 1
     tl.store(out + row * K + pos, v, mask=ok)
+
+
+@triton.jit
+def _prep_shard_store_kernel(
+    pt,
+    group_lens,
+    ctx_lens,
+    pt_loc,
+    slotbase,
+    glen,
+    rl,
+    wf,
+    wp,
+    RANK: tl.constexpr,
+    WS: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One program per request: compact the pages this rank owns, and the local key counts
+    of the group and of each of its R rows (same integers as
+    ``ShardedIndexer.prep_shard_store``'s torch path)."""
+    b = tl.program_id(0)
+    gl = tl.load(group_lens + b)
+    npg = (gl + 63) // 64
+    # limits (in pages) up to which owned pages are counted for the group length and each row
+    fpg = gl // 64
+    lim0 = tl.minimum(fpg, npg)
+    carry = tl.sum(tl.zeros((1,), dtype=tl.int32), 0)
+    cnt_g = tl.sum(tl.zeros((1,), dtype=tl.int32), 0)
+    cnt_r = tl.zeros((R,), dtype=tl.int32)
+    rr = tl.arange(0, R)
+    cl = tl.load(ctx_lens + b * R + rr)
+    lim_r = tl.minimum(cl // 64, npg)
+    for j0 in range(0, wf, BLOCK):
+        j = j0 + tl.arange(0, BLOCK)
+        jm = j < wf
+        pg = tl.load(pt + b * wf + j, mask=jm, other=0)
+        own = jm & (j < npg) & ((pg % WS) == RANK)
+        o = own.to(tl.int32)
+        cs = tl.cumsum(o, 0) + carry
+        dest = cs - 1
+        keep = own & (dest < wp)
+        tl.store(pt_loc + b * wp + dest, pg // WS, mask=keep)
+        tl.store(slotbase + b * wp + dest, pg * 64, mask=keep)
+        cnt_g += tl.sum(o * (j < lim0).to(tl.int32), 0)
+        cnt_r += tl.sum(o[None, :] * (j[None, :] < lim_r[:, None]).to(tl.int32), 1)
+        carry = carry + tl.sum(o, 0)
+    # zero the unfilled tail [total, wp)
+    for c0 in range(0, wp, BLOCK):
+        c = c0 + tl.arange(0, BLOCK)
+        z = (c < wp) & (c >= carry)
+        tl.store(pt_loc + b * wp + c, tl.zeros((BLOCK,), dtype=tl.int32), mask=z)
+        tl.store(slotbase + b * wp + c, tl.zeros((BLOCK,), dtype=tl.int32), mask=z)
+    cap = wp * 64
+    remg = gl % 64
+    pgg = tl.load(pt + b * wf + tl.minimum(fpg, wf - 1))
+    partg = tl.where((remg > 0) & ((pgg % WS) == RANK), remg, 0)
+    tl.store(glen + b, tl.minimum(cnt_g * 64 + partg, cap))
+    remr = cl % 64
+    fpr = tl.minimum(cl // 64, wf - 1)
+    pgr = tl.load(pt + b * wf + fpr)
+    partr = tl.where((remr > 0) & ((pgr % WS) == RANK), remr, 0)
+    tl.store(rl + b * R + rr, tl.minimum(cnt_r * 64 + partr, cap))
 
 
 class ShardedIndexer:
@@ -372,6 +448,7 @@ class ShardedIndexer:
         world: int,
         num_layers: int,
         device,
+        store: bool = False,
     ):
         import torch.distributed._symmetric_memory as symm_mem
 
@@ -379,8 +456,15 @@ class ShardedIndexer:
         self.k = sel.top_k
         self.nc = world * self.k
         self.rm = SHARDED_MAX_ROWS
+        # store: the keys are stored sharded by KV slot page (page % world owns it), so a rank
+        # scores the pages it owns instead of a contiguous slice of every request.
+        self.store = store
         pages = sel.score_width // 64
-        self.wsh = ((pages + world - 1) // world) * 64
+        if store:
+            # Slot-page ownership is not exactly balanced: 25% headroom (20+ sigma at 1M context).
+            self.wsh = (int(-(-pages // world) * 1.25) + 8) * 64
+        else:
+            self.wsh = ((pages + world - 1) // world) * 64
         self.s_off, self.p_off, self.f_off = 0, self.rm * self.nc, 2 * self.rm * self.nc
         self.bufs = []
         for _ in range(num_layers):
@@ -424,10 +508,86 @@ class ShardedIndexer:
         ).int()
         return pt, glen, rl, start_tok[rows_b].int()
 
+    def prep_shard_store(self, prep, r: int):
+        """Per-forward tables when the keys are stored sharded by KV slot page (owner =
+        page % world): the owned pages of every request compacted to the front, their local
+        page ids and global slot bases, and the local (prefix) key counts of the group and of
+        every row. Device ops only (captured with the graph)."""
+        page_table, group_lens, _, _, context_lens = prep
+        ws, dev, rank = self.ws, self.device, self.rank
+        bsz, wf = page_table.shape
+        rows = context_lens.shape[0]
+        wp = self.wsh // 64
+        if (
+            rows == bsz * r
+            and (r & (r - 1)) == 0
+            and page_table.dtype == torch.int32
+            and page_table.is_contiguous()
+            and group_lens.dtype == torch.int32
+            and context_lens.dtype == torch.int32
+        ):
+            pt_loc = torch.empty(bsz, wp, dtype=torch.int32, device=dev)
+            slotbase = torch.empty(bsz, wp, dtype=torch.int32, device=dev)
+            glen = torch.empty(bsz, dtype=torch.int32, device=dev)
+            rl = torch.empty(rows, dtype=torch.int32, device=dev)
+            _prep_shard_store_kernel[(bsz,)](
+                page_table,
+                group_lens.contiguous(),
+                context_lens.contiguous(),
+                pt_loc,
+                slotbase,
+                glen,
+                rl,
+                wf,
+                wp,
+                RANK=rank,
+                WS=ws,
+                R=r,
+                BLOCK=1024,
+                num_warps=8,
+            )
+            return pt_loc, glen, rl, slotbase
+        rows_b = torch.arange(rows, device=dev) // r
+        npg = (group_lens + 63) // 64
+        j = torch.arange(wf, device=dev)
+        own = (j[None, :] < npg[:, None]) & ((page_table % ws) == rank)
+        cs = own.cumsum(1, dtype=torch.int32)
+        dest = torch.where(own, cs - 1, wp).long().clamp(max=wp)
+        ptg = torch.zeros(bsz, wp + 1, dtype=page_table.dtype, device=dev)
+        ptg.scatter_(1, dest, page_table)
+        ptg = ptg[:, :wp].contiguous()
+        pt_loc = (ptg // ws).contiguous()
+
+        def own_len(L, b):
+            L = L.long()
+            fp = L // 64
+            rem = L % 64
+            cnt = torch.where(
+                fp > 0,
+                cs[b, (fp - 1).clamp(0, wf - 1)],
+                torch.zeros_like(fp, dtype=torch.int32),
+            )
+            part = torch.where(
+                (rem > 0) & ((page_table[b, fp.clamp(max=wf - 1)] % ws) == rank),
+                rem,
+                torch.zeros_like(rem),
+            )
+            return (cnt.long() * 64 + part).clamp(max=wp * 64).int()
+
+        glen = own_len(group_lens, torch.arange(bsz, device=dev))
+        rl = own_len(context_lens, rows_b)
+        slotbase = (ptg.int() * 64).contiguous()
+        return pt_loc, glen, rl, slotbase
+
+    def shard_tables(self, prep, r: int):
+        return (
+            self.prep_shard_store(prep, r) if self.store else self.prep_shard(prep, r)
+        )
+
     def get_prep_shard(self, forward_batch, prep, r: int):
         c = getattr(forward_batch, "_sdsa_dec_shprep", None)
         if c is None or c[0] is not prep:
-            c = (prep, self.prep_shard(prep, r))
+            c = (prep, self.shard_tables(prep, r))
             forward_batch._sdsa_dec_shprep = c
         return c[1]
 
@@ -494,6 +654,8 @@ class ShardedIndexer:
             start_row,
             peers,
             self.wsh,
+            r,
+            self.wsh // 64,
             RANK=self.rank,
             NR=self.ws,
             K=k,
@@ -503,6 +665,7 @@ class ShardedIndexer:
             F_OFF=self.f_off,
             BLOCK=triton.next_power_of_2(k),
             num_warps=8,
+            STORE=self.store,
         )
         _wait_all_kernel[(rows,)](
             peers, RANK=self.rank, NR=self.ws, F_OFF=self.f_off, num_warps=1
@@ -534,6 +697,7 @@ class ShardedIndexer:
             NC=nc,
             BLOCK=triton.next_power_of_2(k),
             num_warps=8,
+            STORE=self.store,
         )
         return out
 
@@ -555,5 +719,10 @@ class ShardedIndexer:
             torch.full((r,), 2048, dtype=torch.int32, device=dev),
         )
         self.select(
-            index_q[:r].contiguous(), index_keys, prep, self.prep_shard(prep, r), r, 0
+            index_q[:r].contiguous(),
+            index_keys,
+            prep,
+            self.shard_tables(prep, r),
+            r,
+            0,
         )

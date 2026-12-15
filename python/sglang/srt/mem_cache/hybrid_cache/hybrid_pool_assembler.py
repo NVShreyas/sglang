@@ -1959,15 +1959,33 @@ def _build_qsa_indexer_host_pool(
     info = config.buffer_info
     # Compressed rows span several tokens (SDSA's ratio 1 is one key per token),
     # so the host moves whole KV pages and indexes buffers by device layer.
-    if (
-        info.page_size != root_host_pool.page_size
-        or any(host != device for device, host in config.device_to_host_layer.items())
+    if info.page_size != root_host_pool.page_size or any(
+        host != device for device, host in config.device_to_host_layer.items()
     ):
         raise ValueError(
             f"{config.pool_name}: QSA indexer host requires compressed keys on "
             f"{root_host_pool.page_size}-token pages with every device layer, got "
             f"compress_ratio={info.compress_ratio}, page_size={info.page_size}, "
             f"device_to_host_layer={config.device_to_host_layer}"
+        )
+    from sglang.srt.mem_cache.sdsa_kv_pool import idx_store_world
+
+    if info.compress_ratio == 1 and idx_store_world() > 1:
+        # Sharded SDSA index-key storage: this rank's device buffer holds only its pages.
+        from sglang.srt.distributed.parallel_state import get_attn_tp_group
+        from sglang.srt.mem_cache.pool_host.sdsa_sharded_index_host import (
+            ShardedKeyRowsPoolHost,
+        )
+
+        grp = get_attn_tp_group()
+        return ShardedKeyRowsPoolHost(
+            info,
+            shard=(grp.rank_in_group, grp.world_size),
+            num_host_pages=root_host_pool.page_num,
+            layout=root_host_pool.layout,
+            device=root_host_pool.device,
+            pin_memory=root_host_pool.pin_memory,
+            allocator_type=_get_allocator_type(),
         )
     return QSAIndexerPoolHost(
         info,
@@ -1981,7 +1999,10 @@ def _build_qsa_indexer_host_pool(
 
 def _kv_budget_index_bytes(config: HostPoolGroupConfig) -> int:
     # Compressed key rows share the KV host budget. DSA indexers sit on top of it.
-    return sum(
+    # The host mirror is whole even when the device keys are sharded over ranks.
+    from sglang.srt.mem_cache.sdsa_kv_pool import idx_store_world
+
+    return idx_store_world() * sum(
         buffer.nbytes
         for sidecar in config.sidecars
         if sidecar.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS
