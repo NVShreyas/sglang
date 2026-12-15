@@ -2008,7 +2008,11 @@ def _build_qsa_indexer_host_pool(
             layout=root_host_pool.layout,
             device=root_host_pool.device,
             pin_memory=root_host_pool.pin_memory,
-            allocator_type=_get_allocator_type(),
+            allocator_type=(
+                SHARED_ALLOCATOR_TYPE
+                if getattr(root_host_pool, "shares_host_buffer", False)
+                else _get_allocator_type()
+            ),
         )
     return QSAIndexerPoolHost(
         info,

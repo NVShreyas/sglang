@@ -224,7 +224,9 @@ class L2TransferEngine:
             completion,
         ):
             for transfer in transfers:
-                if getattr(transfer.host_pool, "shares_host_buffer", False):
+                if getattr(
+                    transfer.host_pool, "shares_host_buffer", False
+                ) and not getattr(transfer.host_pool, "splits_pages_by_owner", False):
                     # Ranks share one host buffer: each writes only its own pages.
                     from sglang.srt.mem_cache.pool_host.shared import owner_filter
 

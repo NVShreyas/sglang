@@ -136,7 +136,7 @@ class Memory(msgspec.Struct):
     ] = 0.8
     hicache_share_host_pool: A[
         bool,
-        "Keep one host KV pool per node and map it in every tensor-parallel rank, instead of one pool per rank. Valid only when all ranks hold identical KV pages (a model with a single, replicated KV head), on one node, with the cache mode, no storage backend and a write-through policy. --hicache-size is then the size of the one shared pool, times --hicache-share-host-pool-multiplier. Recurrent-state host pools stay private to each rank.",
+        "Keep one host KV pool per node and map it in every tensor-parallel rank, instead of one pool per rank. Valid only when all ranks hold identical KV pages (a model with a single, replicated KV head), on one node, with the cache mode, no storage backend and a write-through policy. --hicache-size is then the size of the one shared pool, times --hicache-share-host-pool-multiplier. Recurrent-state host pools stay private to each rank. With --dcp-size > 1 on a model that shards its KV cache over the attention-TP group (Nemotron Shortcut) each rank writes only the pages it owns into the shared pool and loads only those back; decode context parallelism is otherwise not supported.",
     ] = False
     hicache_share_host_pool_multiplier: A[
         int,

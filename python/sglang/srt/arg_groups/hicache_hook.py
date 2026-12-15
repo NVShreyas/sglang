@@ -232,7 +232,6 @@ def resolve_hicache_host_memory_mode(server_args: Any):
 
 
 def resolve_hicache_dcp_compatibility(server_args: Any):
-
     from sglang.srt.arg_groups.nemotron_shortcut_hook import shards_kv_over_dcp
 
     cfg = resolving_view(server_args)
@@ -467,6 +466,8 @@ def resolve_unified_memory_layout_io(server_args: Any):
 def validate_hicache_share_host_pool(server_args: Any):
     """--hicache-share-host-pool maps one host pool in every TP rank, which is
     only sound when the ranks hold identical pages and one write path fills them."""
+    from sglang.srt.arg_groups.nemotron_shortcut_hook import shards_kv_over_dcp
+
     cfg = resolving_view(server_args)
     if cfg.hicache_share_host_pool_multiplier < 1:
         raise ValueError("--hicache-share-host-pool-multiplier must be at least 1.")
@@ -486,7 +487,10 @@ def validate_hicache_share_host_pool(server_args: Any):
         "more than one node": cfg.nnodes > 1,
         "pipeline parallelism": cfg.pp_size > 1,
         "DP attention": attn_dp_enabled_of(cfg),
-        "decode context parallelism": cfg.dcp_size > 1,
+        # Nemotron Shortcut's sharded host classes write only their own pages
+        # (splits_pages_by_owner), which is what the shared buffer needs.
+        "decode context parallelism": cfg.dcp_size > 1
+        and not shards_kv_over_dcp(server_args),
         "prefill/decode disaggregation": cfg.disaggregation_mode != "null",
         "HiSparse": cfg.enable_hisparse,
     }

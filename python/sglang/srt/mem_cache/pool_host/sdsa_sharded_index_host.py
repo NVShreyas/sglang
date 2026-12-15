@@ -3,7 +3,9 @@
 The host side stays whole (one row per KV page), but each rank's device buffer holds only
 the key pages it owns: owner(KV slot page) = page % world, local device page = page // world.
 A rank therefore backs up and loads only the pages it owns; the other ranks' pages come from
-their own transfers into the same host rows.
+their own transfers into the same host rows. With a shared host buffer (--hicache-share-host-pool)
+those rows are one buffer for all ranks and the owner is the same device page owner as for the
+K/V shards, so a page's K/V rows and key row are always written by the same rank.
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
 
 
 class ShardedKeyRowsPoolHost(QSAIndexerPoolHost):
+    splits_pages_by_owner = True
+
     def __init__(self, buffer_info, *, shard: tuple[int, int], **kwargs):
         super().__init__(buffer_info, **kwargs)
         self.shard = shard

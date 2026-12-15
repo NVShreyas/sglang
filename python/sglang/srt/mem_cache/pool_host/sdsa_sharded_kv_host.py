@@ -6,7 +6,10 @@ page // world. A rank therefore backs up and loads only the pages it owns, with 
 device slots rewritten to local slots; its host rows of other ranks' pages stay unused.
 
 A packed MTP draft layer keeps replicated device K/V on global slots: it is moved
-whole, with the unfiltered indices.
+whole, with the unfiltered indices. When the host buffer is shared by the ranks
+(--hicache-share-host-pool) the target pages are written by their owners into the one
+buffer and each rank loads its own pages back; the draft layers hold the same bytes on
+every rank, so each draft page is written by the rank with host page % world == rank.
 """
 
 from __future__ import annotations
@@ -16,10 +19,15 @@ import torch
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_all_layer as jit_transfer_hicache_all_layer,
 )
+from sglang.srt.mem_cache.pool_host.shared import split_by_page_owner
 
 
 def make_sharded_kv_host_cls(base: type) -> type:
     class ShardedKVPoolHost(base):
+        # Each rank moves only the target pages it owns, so a shared host buffer
+        # needs no second owner split on top.
+        splits_pages_by_owner = True
+
         def __init__(self, *args, shard: tuple[int, int], **kwargs):
             super().__init__(*args, **kwargs)
             self.shard = shard
@@ -77,9 +85,14 @@ def make_sharded_kv_host_cls(base: type) -> type:
             if h.numel():
                 self._backup_layers(0, target, h, d)
             if self.layer_num > target:
-                self._backup_layers(
-                    target, self.layer_num, host_indices, device_indices
-                )
+                dh, dd = host_indices, device_indices
+                if self.shares_host_buffer:
+                    rank, world = self.shard
+                    dh, dd = split_by_page_owner(
+                        dh, dd, page_size=self.page_size, rank=rank, size=world
+                    )
+                if dh.numel():
+                    self._backup_layers(target, self.layer_num, dh, dd)
 
         def load_to_device_per_layer(
             self,

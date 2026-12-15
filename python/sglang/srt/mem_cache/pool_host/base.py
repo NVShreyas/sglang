@@ -434,6 +434,9 @@ class HostKVCache(abc.ABC):
     # True when the host buffer is one mapping shared by the ranks of a group
     # (set from the allocator): device-to-host writes are then split by page owner.
     shares_host_buffer = False
+    # True when the pool already writes only the pages its rank owns (sharded
+    # device storage): the shared-buffer owner split is then not applied again.
+    splits_pages_by_owner = False
     stores_page_envelope = False
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
