@@ -51,6 +51,11 @@ if TYPE_CHECKING:
 # owner ranks (sharded index-key storage, generic path); arbitrary.
 _IDX_STAGE_MAX_BYTES = 5 << 30
 
+# Fused sparse-prefill selection (see sdsa_prefill_select.py) only pays off on big
+# long-context extends: below these it keeps the generic path.
+_PREFILL_SELECT_MIN_CTX = 4096
+_PREFILL_SELECT_MIN_ROWS = 1024
+
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
 
@@ -89,6 +94,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
     decode_select = None
     sharded_select_enabled = False
     sharded_indexer = None
+    prefill_select_enabled = False
+    prefill_select = None
+    prefill_plan = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -128,6 +136,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         # --dcp-size > 1 shards the select over the attention-TP ranks (the server
         # arguments check that it needs the decode select).
         self.sharded_select_enabled = get_parallel().dcp_size > 1
+        self.prefill_select_enabled = (
+            envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_PREFILL_SELECT.get()
+        )
 
     # ------------------------------------------------------------------
     # Metadata
@@ -137,12 +148,40 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         mode = forward_batch.forward_mode
         self.extend_rows = None
         self.extend_is_sparse = False
+        self.prefill_plan = None
         if not mode.is_extend() or mode.is_target_verify():
             return
         max_len = max(forward_batch.seq_lens_cpu.tolist(), default=0)
         self.extend_is_sparse = max_len > self.index_topk
         if self.extend_is_sparse:
             self.extend_rows = self._extend_rows(forward_batch)
+            if self.prefill_select_enabled and self.index_pool.idx_shard is None:
+                self._plan_prefill_select(forward_batch, max_len)
+
+    def _plan_prefill_select(self, forward_batch: ForwardBatch, max_len: int) -> None:
+        """Tile layout for the fused prefill select, when the extend is big enough
+        (long context, enough rows, little 128-row tile padding). Draft extends and
+        small batches keep the generic path."""
+        lens = forward_batch.extend_seq_lens_cpu
+        pre = forward_batch.extend_prefix_lens_cpu
+        if (
+            lens is None
+            or pre is None
+            or forward_batch.forward_mode.is_draft_extend_v2()
+            or max_len < _PREFILL_SELECT_MIN_CTX
+        ):
+            return
+        rows = sum(lens)
+        padded = sum(-(-n // 128) * 128 for n in lens if n > 0)
+        if rows < _PREFILL_SELECT_MIN_ROWS or padded > 1.5 * rows:
+            return
+        if self.prefill_select is None:
+            from sglang.srt.layers.attention.sdsa_prefill_select import (
+                SdsaPrefillSelect,
+            )
+
+            self.prefill_select = SdsaPrefillSelect(self.index_topk, self.device)
+        self.prefill_plan = self.prefill_select.plan(list(lens), list(pre))
 
     @staticmethod
     def _extend_rows(forward_batch: ForwardBatch) -> SdsaRows:
@@ -409,17 +448,28 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             )
             if fast is not None:
                 return fast
-        # Only the page column is gathered per layer; top-k maps positions through
-        # the pool's req_to_token rows in place.
-        page_table = (
-            self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
-            // SDSA_INDEX_PAGE
-        )
-        if self.index_pool.idx_shard is not None:
-            # Keys are stored sharded: gather the request pages from their owner ranks.
-            index_keys, page_table = self._stage_index_keys(
-                layer, forward_batch, page_table, index_q.shape[-1]
+        fused_slots = None
+        if self.prefill_plan is not None and rows is self.extend_rows:
+            # Exact Top-K slots of every row, without the [rows, width] score matrix.
+            fused_slots = self.prefill_select.select(
+                self.prefill_plan,
+                index_q,
+                index_keys,
+                self.req_to_token,
+                forward_batch.req_pool_indices,
             )
+        else:
+            # Only the page column is gathered per layer; top-k maps positions through
+            # the pool's req_to_token rows in place.
+            page_table = (
+                self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
+                // SDSA_INDEX_PAGE
+            )
+            if self.index_pool.idx_shard is not None:
+                # Keys are stored sharded: gather the request pages from their owner ranks.
+                index_keys, page_table = self._stage_index_keys(
+                    layer, forward_batch, page_table, index_q.shape[-1]
+                )
         topk = self.index_topk
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
 
@@ -431,25 +481,32 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             end = min(num_rows, start + chunk)
             requests = rows.requests[start:end]
             context_lens = rows.context_lens[start:end]
-            scores = torch.empty(
-                (end - start, self.score_width), dtype=torch.float32, device=q.device
-            )
-            indexer_scores(
-                index_q[start:end].contiguous(),
-                index_keys,
-                page_table,
-                context_lens,
-                requests=requests,
-                scores=scores,
-            )
-            slots = top_k_page_table_transform(
-                scores,
-                self.req_to_token,
-                context_lens,
-                topk,
-                row_to_batch=forward_batch.req_pool_indices[requests].to(torch.int32),
-                dsa_graph_safe=True,
-            )
+            if fused_slots is not None:
+                slots = fused_slots[start:end]
+            else:
+                scores = torch.empty(
+                    (end - start, self.score_width),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
+                indexer_scores(
+                    index_q[start:end].contiguous(),
+                    index_keys,
+                    page_table,
+                    context_lens,
+                    requests=requests,
+                    scores=scores,
+                )
+                slots = top_k_page_table_transform(
+                    scores,
+                    self.req_to_token,
+                    context_lens,
+                    topk,
+                    row_to_batch=forward_batch.req_pool_indices[requests].to(
+                        torch.int32
+                    ),
+                    dsa_graph_safe=True,
+                )
             o = trtllm_batch_decode_with_kv_cache(
                 query=q[start:end],
                 kv_cache=kv_cache,

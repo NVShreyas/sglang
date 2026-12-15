@@ -1219,6 +1219,12 @@ class Envs:
     # the per-forward tables built once and shared by all layers. Read when the
     # attention backend is created; default OFF.
     SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT = EnvBool(False)
+    # Nemotron Shortcut: choose the sparse-attention keys of long extend (prefill)
+    # batches with FlashInfer's fused tiled Top-K select instead of materializing the
+    # FP32 score matrix. Same selected keys as the default path; applies to extends of
+    # at least 1024 rows with at least 4096 context tokens. Read when the attention
+    # backend is created; default OFF.
+    SGLANG_NEMOTRON_SHORTCUT_SDSA_PREFILL_SELECT = EnvBool(False)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
