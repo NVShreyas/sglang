@@ -247,6 +247,88 @@ def _combine_eager(out, ro, rl, n, G: tl.constexpr):
     )
 
 
+@triton.jit(do_not_specialize=["pts", "W", "ql"])
+def _draft_filter(
+    pt,
+    pts,
+    seqlens,
+    bt,
+    W,
+    nr,
+    nre,
+    peers,
+    ql,
+    RANK: tl.constexpr,
+    G: tl.constexpr,
+    LG: tl.constexpr,
+    QF_OFF: tl.constexpr,
+    PB: tl.constexpr,
+    WAIT: tl.constexpr,
+):
+    # Dense layer (the MTP draft), K/V sharded by page (owner = page % G). Row r is query
+    # row i = r % ql of request b = r // ql; it sees the first
+    # L_i = seqlens[b] - (ql - 1 - i) keys. Compacts the pages of the request this rank owns
+    # (in page table order, at local page = page >> LG) into bt[row] and counts the owned
+    # keys among the first L_i. Only the last owned page can be partial, so reading n
+    # tokens in compacted order is exactly the owned keys of the row. A rank that owns
+    # none gets page 0 as filler (its lse is -inf in the exchange, weight 0). WAIT: also
+    # waits for the q flags of the G senders, as _own_filter does.
+    row = tl.program_id(0)
+    b = row // ql
+    i = row % ql
+    L = tl.maximum(tl.load(seqlens + b).to(tl.int32) - (ql - 1 - i), 0)
+    npg = (L + 63) // 64
+    cnt = tl.sum(tl.zeros([PB], tl.int32), 0)
+    tok = tl.sum(tl.zeros([PB], tl.int32), 0)
+    prow = pt + b.to(tl.int64) * pts
+    brow = bt + row.to(tl.int64) * W
+    for s in range(0, npg, PB):
+        j = s + tl.arange(0, PB)
+        m = j < npg
+        p = tl.load(prow + j, mask=m, other=0)
+        own = m & ((p & (G - 1)) == RANK)
+        oi = own.to(tl.int32)
+        pos = cnt + tl.cumsum(oi, 0) - 1
+        tl.store(brow + pos, p >> LG, mask=own)
+        tok += tl.sum(tl.where(own, tl.minimum(L - j * 64, 64), 0), 0)
+        cnt += tl.sum(oi, 0)
+    tl.store(brow, 0, mask=cnt == 0)
+    tl.store(nr + row, tok)
+    tl.store(nre + row, tl.maximum(tok, 1))
+    if WAIT:
+        pb = tl.load(peers + RANK).to(tl.pointer_type(tl.int32))
+        t = tl.arange(0, G)
+        if _tid() < G:
+            _wait_acq_timeout(pb + QF_OFF // 4 + row * 4 + t, _WAIT_TIMEOUT_NS)
+        _bar()
+
+
+@triton.jit
+def _stage_pages(
+    src_pages,
+    peers,
+    out_k,
+    out_v,
+    v_off,
+    LG: tl.constexpr,
+    G: tl.constexpr,
+    PAGE_I32: tl.constexpr,
+):
+    # One program per staged page: copies the K and V rows (PAGE_I32 int32 each) of global
+    # page src_pages[i] from the rank that owns it. peers holds the base pointers of each
+    # rank's fused [2, rows, heads, dim] K/V buffer, v_off the byte offset of V in it.
+    i = tl.program_id(0)
+    pg = tl.load(src_pages + i).to(tl.int64)
+    base = tl.load(peers + (pg & (G - 1)))
+    off = (pg >> LG) * (PAGE_I32 * 4)
+    kp = (base + off).to(tl.pointer_type(tl.int32))
+    vp = (base + v_off + off).to(tl.pointer_type(tl.int32))
+    c = tl.arange(0, PAGE_I32)
+    o = i.to(tl.int64) * PAGE_I32 + c
+    tl.store(out_k + o, tl.load(kp + c))
+    tl.store(out_v + o, tl.load(vp + c))
+
+
 def _align(x: int) -> int:
     return (x + 255) // 256 * 256
 
@@ -412,6 +494,112 @@ class DcpExchange:
 
         self.push_q(q, 0)
         self.attend(1, slots, 0, call)
+        torch.cuda.synchronize()
+
+    # ---------------- dense (draft) layer, decode-shaped rows (graph safe) ----------------
+    def ensure_dense(self, width: int) -> None:
+        """Eager: the per-row compacted page table scratch ([max_rows, width] int32) that
+        the dense filter writes. It only grows, so a CUDA graph that captured it keeps a
+        valid pointer; call it with the widest page table before any capture."""
+        if getattr(self, "_dbt", None) is None or self._dbt.shape[1] < width:
+            self._dbt = torch.zeros(
+                self.RM, width, dtype=torch.int32, device=self.device
+            )
+
+    def attend_dense(
+        self,
+        rows: int,
+        page_table: torch.Tensor,
+        seqlens: torch.Tensor,
+        ql: int,
+        call,
+        layer_slot: int = 0,
+    ) -> torch.Tensor:
+        """page_table: int32 [bs, W] global page ids (rows = bs * ql); seqlens: int32 [bs]
+        key counts including the ql new tokens. The q rows were pushed with
+        ``push_q(q, layer_slot)``. ``call(q_all, bt, nre, out, lse)`` runs the dense paged
+        decode (one query token per row, with the log-sum-exp) on this rank's local pages.
+        Returns the combined o of this rank's heads, bf16 [rows, HQ * D]."""
+        lay, peers = self.lay, self.peers[layer_slot]
+        width = self._dbt.shape[1]
+        assert page_table.shape[1] <= width, (
+            "call ensure_dense with the widest page table"
+        )
+        _draft_filter[(rows,)](
+            page_table,
+            page_table.stride(0),
+            seqlens,
+            self._dbt,
+            width,
+            self.nr,
+            self.nre,
+            peers,
+            ql,
+            RANK=self.rank,
+            G=self.G,
+            LG=self.LG,
+            QF_OFF=lay["QF"],
+            PB=1024,
+            WAIT=True,
+            num_warps=8,
+        )
+        arena = self.arena[layer_slot]
+        q_all = (
+            arena[lay["Q"] : lay["Q"] + self.RM * self.HQG * HEAD_DIM]
+            .view(torch.float8_e4m3fn)
+            .view(self.RM, self.HQG, HEAD_DIM)
+        )
+        call(
+            q_all[:rows],
+            self._dbt[:rows],
+            self.nre[:rows],
+            self.o[:rows],
+            self.lse[:rows],
+        )
+        _o_push[(rows,)](
+            self.o.view(torch.int32),
+            self.lse,
+            self.nr,
+            peers,
+            MY=self.rank,
+            G=self.G,
+            OW=HEADS_PER_RANK * HEAD_DIM // 2,
+            O_OFF=lay["O"],
+            LSE_OFF=lay["LSE"],
+            OF_OFF=lay["OF"],
+            num_warps=8,
+        )
+        out = torch.empty(
+            rows, HEADS_PER_RANK * HEAD_DIM, dtype=torch.bfloat16, device=self.device
+        )
+        _combine[(rows,)](
+            out,
+            peers,
+            RANK=self.rank,
+            G=self.G,
+            O_OFF=lay["O"],
+            LSE_OFF=lay["LSE"],
+            OF_OFF=lay["OF"],
+            num_warps=8,
+        )
+        return out
+
+    def warm_dense(self, width: int = 64) -> None:
+        """Eager and collective: compile the dense filter and the exchange kernels (a
+        capture cannot) with one empty row."""
+        self.ensure_dense(width)
+        q = torch.zeros(
+            1, HEADS_PER_RANK, HEAD_DIM, dtype=torch.float8_e4m3fn, device=self.device
+        )
+        page_table = torch.zeros(1, width, dtype=torch.int32, device=self.device)
+        seqlens = torch.ones(1, dtype=torch.int32, device=self.device)
+
+        def call(q_all, bt, nre, o, lse):
+            o.zero_()
+            lse.zero_()
+
+        self.push_q(q, 0)
+        self.attend_dense(1, page_table, seqlens, 1, call, 0)
         torch.cuda.synchronize()
 
     # ---------------- extend (eager, NCCL) ----------------

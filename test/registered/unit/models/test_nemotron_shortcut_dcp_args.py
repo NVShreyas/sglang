@@ -20,6 +20,8 @@ OK = dict(
     decode_select=True,
     sdsa=True,
     page_size=64,
+    speculative_algorithm=None,
+    speculative_num_steps=None,
 )
 
 
@@ -31,6 +33,7 @@ class TestValidateDcpLaunch(CustomTestCase):
     def test_accepts_the_supported_launch(self):
         _check()
         _check(dcp_size=2, attn_tp_size=2)
+        _check(speculative_algorithm="NEXTN", speculative_num_steps=1)
         _check(dcp_size=1, attn_tp_size=4, decode_select=False)  # off: no checks
 
     def test_rejections(self):
@@ -40,6 +43,10 @@ class TestValidateDcpLaunch(CustomTestCase):
             (dict(dcp_size=3, attn_tp_size=3), "power of two"),
             (dict(dcp_size=8, attn_tp_size=8), "largest group"),
             (dict(page_size=128), "--page-size 64"),
+            (
+                dict(speculative_algorithm="NEXTN", speculative_num_steps=3),
+                "--speculative-num-steps 1",
+            ),
             (dict(attn_dp_size=2), "attention data parallelism"),
             (dict(disaggregation_mode="decode"), "PD disaggregation"),
             (dict(enable_hisparse=True), "hisparse"),

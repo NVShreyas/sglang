@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
@@ -76,6 +76,8 @@ def validate_dcp_launch(
     decode_select: bool,
     sdsa: bool,
     page_size: int,
+    speculative_algorithm: Optional[str],
+    speculative_num_steps: Optional[int],
 ) -> None:
     """Startup checks for ``--dcp-size > 1`` on Nemotron Shortcut."""
     if dcp_size <= 1:
@@ -120,6 +122,12 @@ def validate_dcp_launch(
         raise ValueError(
             "--dcp-size > 1 does not support --enable-hisparse for Nemotron Shortcut."
         )
+    if speculative_algorithm is not None and speculative_num_steps != 1:
+        raise ValueError(
+            "--dcp-size > 1 with speculative decoding needs --speculative-num-steps 1 "
+            "for Nemotron Shortcut: the sharded draft layer does not run several "
+            f"draft steps yet (got {speculative_num_steps})."
+        )
     if not decode_select:
         raise ValueError(
             "--dcp-size > 1 needs SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT=1: "
@@ -149,6 +157,8 @@ def check_nemotron_shortcut_server_args(server_args: Any) -> None:
         decode_select=envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get(),
         sdsa=sdsa_index_head_dim(hf_config) is not None,
         page_size=cfg.page_size,
+        speculative_algorithm=cfg.speculative_algorithm,
+        speculative_num_steps=cfg.speculative_num_steps,
     )
 
 

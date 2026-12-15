@@ -5,8 +5,9 @@ hold only the pages it owns: owner(KV slot page) = page % world, local device pa
 page // world. A rank therefore backs up and loads only the pages it owns, with its
 device slots rewritten to local slots; its host rows of other ranks' pages stay unused.
 
-A packed MTP draft layer keeps replicated device K/V on global slots: it is moved
-whole, with the unfiltered indices.
+A packed MTP draft layer keeps replicated device K/V on global slots, so it is moved
+whole, with the unfiltered indices, unless its pool is sharded as well: then it follows
+the target's rule exactly.
 """
 
 from __future__ import annotations
@@ -20,9 +21,16 @@ from sglang.kernels.ops.kvcache.hicache import (
 
 def make_sharded_kv_host_cls(base: type) -> type:
     class ShardedKVPoolHost(base):
-        def __init__(self, *args, shard: tuple[int, int], **kwargs):
+        def __init__(
+            self,
+            *args,
+            shard: tuple[int, int],
+            draft_sharded: bool = False,
+            **kwargs,
+        ):
             super().__init__(*args, **kwargs)
             self.shard = shard
+            self.draft_sharded = draft_sharded
             if self.layout != "page_first":
                 raise NotImplementedError(
                     f"Sharded K/V storage needs the page_first host layout, got {self.layout}."
@@ -74,6 +82,10 @@ def make_sharded_kv_host_cls(base: type) -> type:
                 return
             target = self.target_layer_num
             h, d = self._own(host_indices, device_indices)
+            if self.draft_sharded:
+                if h.numel():
+                    self._backup_layers(0, self.layer_num, h, d)
+                return
             if h.numel():
                 self._backup_layers(0, target, h, d)
             if self.layer_num > target:
@@ -91,7 +103,9 @@ def make_sharded_kv_host_cls(base: type) -> type:
             *,
             is_draft: bool = False,
         ):
-            if is_draft or layer_id >= self.target_layer_num:
+            if (
+                is_draft or layer_id >= self.target_layer_num
+            ) and not self.draft_sharded:
                 return super().load_to_device_per_layer(
                     device_pool,
                     host_indices,

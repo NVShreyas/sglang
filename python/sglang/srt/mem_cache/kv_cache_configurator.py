@@ -3278,6 +3278,14 @@ class KVCacheConfigurator:
         elif qsa_profile is None:
             pool_class = HybridLinearKVPool
             extra_args["use_mla"] = self.use_mla_backend
+            if self.is_draft_worker:
+                from sglang.srt.mem_cache.sdsa_sharded_draft_kv_pool import (
+                    SdsaShardedDraftKVPool,
+                    draft_kv_store_world,
+                )
+
+                if draft_kv_store_world() > 1:
+                    pool_class = SdsaShardedDraftKVPool
         else:
             pool_class = QSATokenToKVPool
             extra_args.update(

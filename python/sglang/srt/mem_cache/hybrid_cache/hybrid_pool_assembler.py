@@ -151,6 +151,9 @@ def _mha_host_inputs(pool, info, drafts=()):
 
         host_cls = make_sharded_kv_host_cls(host_cls)
         kwargs["shard"] = shard
+        kwargs["draft_sharded"] = bool(drafts) and all(
+            getattr(draft, "kv_shard", None) is not None for draft in drafts
+        )
     return host_cls, kwargs
 
 

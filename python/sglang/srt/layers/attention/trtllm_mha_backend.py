@@ -13,6 +13,7 @@ Sliding window and attention sink features are supported.
 """
 
 import contextlib
+import dataclasses
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
@@ -407,6 +408,16 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # page table on-device sized to this constant, so it never reads a runtime
         # max. See _fill_page_table_device.
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        # The MTP draft's K/V pool is sharded by page owner
+        # (--dcp-size > 1). None = replicated.
+        self._sharded_draft_pool = None
+        from sglang.srt.mem_cache.sdsa_sharded_draft_kv_pool import (
+            SdsaShardedDraftKVPool,
+        )
+
+        if isinstance(model_runner.token_to_kv_pool, SdsaShardedDraftKVPool):
+            self._sharded_draft_pool = model_runner.token_to_kv_pool
+            self._sharded_draft_pool.exchange.ensure_dense(self.max_num_pages)
 
         # Forward metadata
         self.forward_metadata: Optional[TRTLLMMHAMetadata] = None
@@ -1279,6 +1290,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
 
         cache_loc = self._get_layer_cache_loc(layer, forward_batch)
+        if self._sharded_draft_pool is not None:
+            cache_loc = self._sharded_draft_pool.kv_local_loc(cache_loc)
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         # Layers without checkpoint KV scales fall back to the backend-owned
         # float32 ones tensor; letting the op synthesize one costs a fill
@@ -1937,6 +1950,61 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _sharded_draft_rows(
+        self, q, kv_cache, page_table, bmm1_scale, bmm2_scale, layer
+    ) -> torch.Tensor:
+        """Draft rows on the sharded draft K/V: one decode row per query token over this
+        rank's owned pages (all heads), then the (o, lse) exchange and combine of the
+        target layers. ``cache_seqlens`` already counts the new tokens."""
+        from sglang.srt.layers.attention.sdsa_dcp import HEAD_DIM, HEADS_PER_RANK
+
+        if q.dtype != torch.float8_e4m3fn or self.q_data_type != torch.bfloat16:
+            raise NotImplementedError(
+                "Sharded draft K/V storage needs an FP8 KV cache and BF16 activations."
+            )
+        if layer.tp_q_head_num != HEADS_PER_RANK or layer.head_dim != HEAD_DIM:
+            raise NotImplementedError(
+                f"Sharded draft K/V storage needs {HEADS_PER_RANK} query heads of "
+                f"dimension {HEAD_DIM} per rank."
+            )
+        exchange = self._sharded_draft_pool.exchange
+        metadata = self.forward_metadata
+        query_len = metadata.max_seq_len_q
+        rows = q.shape[0]
+        bs = metadata.cache_seqlens_int32.shape[0]
+        if rows != bs * query_len or rows > exchange.RM:
+            raise RuntimeError(
+                f"Sharded draft K/V storage: {rows} draft rows ({bs} requests x "
+                f"{query_len}) exceed the exchange capacity {exchange.RM}."
+            )
+        exchange.push_q(q.contiguous(), 0)
+
+        def call(q_all, bt, nre, o, lse):
+            with self._full_attn_kv_split_scope(
+                window_left=-1, batch_size=q_all.shape[0], kv_cache=kv_cache
+            ):
+                flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                    query=q_all,
+                    kv_cache=kv_cache,
+                    workspace_buffer=self.workspace_buffer,
+                    block_tables=bt,
+                    seq_lens=nre,
+                    max_seq_len=self.max_kv_len,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    out_dtype=torch.bfloat16,
+                    kv_layout="HND",
+                    backend="trtllm-gen",
+                    return_lse=True,
+                    out=o,
+                    lse=lse,
+                    multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+                )
+
+        return exchange.attend_dense(
+            rows, page_table, metadata.cache_seqlens_int32, query_len, call
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1984,14 +2052,23 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                         ),
                     )
                 else:
+                    write_loc = KVWriteLoc.for_batch(
+                        forward_batch,
+                        window_locs=window_write_locs(
+                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                        ),
+                    )
+                    if self._sharded_draft_pool is not None:
+                        # Only the owner of a page writes a real slot.
+                        write_loc = dataclasses.replace(
+                            write_loc,
+                            loc=self._sharded_draft_pool.kv_local_loc(
+                                write_loc.loc
+                            ).contiguous(),
+                        )
                     self.kv_layers.layer(layer.layer_id).store(
                         layer,
-                        KVWriteLoc.for_batch(
-                            forward_batch,
-                            window_locs=window_write_locs(
-                                self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                            ),
-                        ),
+                        write_loc,
                         k,
                         v,
                         *self._kv_write_scales(layer),
@@ -2017,11 +2094,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
         kv_pool_is_hnd = False
+        staged_page_table = None
         if uses_native_fp4:
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
             k_cache, v_cache = kv_cache
         else:
             k_cache_raw, v_cache_raw = self.kv_layers.read(layer.layer_id).kv()
+            if self._sharded_draft_pool is not None and not uses_decode_kernel:
+                # Draft prefill extend with sharded K/V: gather every page of the batch
+                # from its owner and run the unchanged dense kernel on the staged copy
+                # (the cached prefix is not local).
+                k_stage, v_stage, staged_page_table = (
+                    self._sharded_draft_pool.stage_pages(
+                        self.forward_metadata.page_table,
+                        forward_batch.seq_lens_cpu.tolist(),
+                        self.page_size,
+                    )
+                )
+                k_cache_raw = k_stage.view(k_cache_raw.dtype)
+                v_cache_raw = v_stage.view(v_cache_raw.dtype)
             if not self.use_fmha_v2 or uses_decode_kernel:
                 # Decode and SM100 batch_context kernels require HND layout.
                 k_cache, v_cache = self._reshape_paged_kv_cache(
@@ -2059,6 +2150,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         page_table = self._get_layer_page_table(layer, forward_batch)
         native_out = self._nvfp4_output_view(q) if uses_native_fp4 else None
+        if self._sharded_draft_pool is not None:
+            if staged_page_table is not None:
+                page_table = staged_page_table
+            elif forward_batch.forward_mode.is_draft_extend_v2():
+                return self._sharded_draft_rows(
+                    q, kv_cache, page_table, bmm1_scale, bmm2_scale, layer
+                )
 
         if uses_decode_kernel:
             if (

@@ -405,6 +405,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             is_draft_worker=kvc.is_draft_worker,
         )
 
+        # Bytes per token the EAGLE block below charges for the draft.
+        draft_charged = 0
+
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
         if (
@@ -497,11 +500,17 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         draft_cell_size * draft_num_layers / int(num_layers)
                     )
                     self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
+                    draft_charged = draft_kv_size * draft_loc_space_scale * dcp_size
 
         # Sharded K/V storage: a rank holds 1/world of the target's K/V bytes. The draft
-        # share above was priced from the replicated cell and stays whole.
+        # share above was priced from the replicated cell and stays whole unless the draft
+        # layer is sharded as well.
         if not kvc.is_draft_worker:
             self._cell_size -= self._sharded_kv_savings(kvc, num_layers)
+            if draft_charged:
+                self._cell_size += (
+                    self._sharded_draft_kv_cell(kvc, draft_charged) - draft_charged
+                )
 
         # DFLASH/DSPARK: the draft's per-token KV cost can differ from the target's
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
@@ -793,6 +802,28 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             * torch._utils._element_size(kvc.kv_cache_dtype)
         )
         return kv_bytes - kv_bytes // world
+
+    @staticmethod
+    def _sharded_draft_kv_cell(kvc: KVCacheConfigurator, charged: int) -> int:
+        """Bytes per token a rank stores of the MTP draft's K/V when it is sharded
+        (--dcp-size > 1): one layer of K and V, no index keys,
+        1/world of it per rank. The draft was first priced from the target's cell
+        (index keys included) scaled by the draft layer count, which is not what the
+        draft pool holds. Returns ``charged`` when the draft is not sharded."""
+        from sglang.srt.mem_cache.sdsa_sharded_draft_kv_pool import (
+            draft_kv_store_world,
+        )
+
+        world = draft_kv_store_world()
+        if world == 1:
+            return charged
+        model_config = kvc.model_config
+        return (
+            model_config.get_num_kv_heads(get_parallel().attn_tp_size, 1)
+            * (model_config.head_dim + model_config.v_head_dim)
+            * torch._utils._element_size(kvc.kv_cache_dtype)
+            // world
+        )
 
     @staticmethod
     def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
