@@ -2645,6 +2645,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             self._kv_copy_config = None
             return
 
+        if getattr(self, "page_buffer", None) is not None:
+            self._kv_copy_config = None  # NVFP4 page-interleaved pool: slot moves (tiled KV copy) are not supported
+            return
+
         # The tiled copy uses `data_strides[i]` as both slot stride and copy width.
         for buf in self._slot_move_pointer_buffers():
             assert buf.is_contiguous(), (
@@ -2740,6 +2744,11 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self.v_scale_buffer = buf.get("v_scale_buffer")
         self.native_k_scale_buffer = buf.get("native_k_scale_buffer")
         self.native_v_scale_buffer = buf.get("native_v_scale_buffer")
+        self.page_buffer = buf.get("page_buffer")  # NVFP4 page layout: [pages, 2, 64, 144] per layer (views above)
+        if self.page_buffer is not None:
+            from sglang.srt.layers.attention.sdsa_backend import prepare_cake_pool
+
+            prepare_cake_pool(self)  # FlashInfer Cake: module, workspace, identity table (eager, before graph capture)
         self.dq_k_buffer = buf.get("dq_k_buffer")
         self.dq_v_buffer = buf.get("dq_v_buffer")
         self.store_dtype = buf.get("store_dtype", torch.uint8)
@@ -2937,6 +2946,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Per-buffer layout descriptors, k0..k(L-1) then v0..v(L-1). Drives both the
         CUDA-VMM post-capture backing and PD-transfer registration
         (get_contiguous_buf_infos). Override per layout."""
+        if getattr(self, "page_buffer", None) is not None:
+            return []  # NVFP4 page-interleaved pool: no PD-transfer / post-capture descriptors (leading axis is pages, 4 views per page)
         itemsize = self.store_dtype.itemsize
         # Derive from the real buffers when they exist (covers arbitrary layouts,
         # e.g. vectorized_5d); fall back to _kv_buffer_shapes for the pre-allocation

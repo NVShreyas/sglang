@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable, Optional
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -491,12 +493,22 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         from sglang.srt.model_loader.utils import resolve_language_model
 
         model = getattr(model_runner, "model", model_runner)
-        language_model = (
-            model if hasattr(model, "layers") else resolve_language_model(model)
-        )
+        try:
+            language_model = (
+                model if hasattr(model, "layers") else resolve_language_model(model)
+            )
+            layers = language_model.layers
+        except AttributeError:
+            # MTP draft models (NemotronShortcutForCausalLMMTP) have no `.model.layers`: take their RadixAttention modules.
+            from sglang.srt.layers.radix_attention import RadixAttention
+
+            layers = [m for m in model.modules() if isinstance(m, RadixAttention)]
 
         attention_layers = []
-        for layer in language_model.layers:
+        for layer in layers:
+            if type(layer).__name__ == "RadixAttention":
+                attention_layers.append(layer)
+                continue
             if hasattr(layer, "self_attn"):
                 if hasattr(layer.self_attn, "attn"):
                     attention_layers.append(layer.self_attn.attn)
@@ -554,10 +566,13 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
             # it into 6.0 needlessly pushes the online block scales toward the
             # low-precision end of E4M3. Real calibrated scales are tiny
             # positive values and need the E2M1_MAX conversion below.
+            # SGLANG_OPT_NEMOTRON_SHORTCUT_NVFP4_KV_SCALE_MULT (default E2M1_MAX = 6, the SM100 convention above): this checkpoint's k_scale / v_scale are
+            # amax / 448 (measured), so the factor only places the block scales inside E4M3's range; 1.0 uses the stored scale as is.
+            mult = float(os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_NVFP4_KV_SCALE_MULT", E2M1_MAX))
             if get_platform().is_sm100 and k_scale != 1.0:
-                k_scale *= E2M1_MAX
+                k_scale *= mult
             if get_platform().is_sm100 and v_scale != 1.0:
-                v_scale *= E2M1_MAX
+                v_scale *= mult
             k_scales_cpu[layer_id] = k_scale
             v_scales_cpu[layer_id] = v_scale
             self.k_scales_float[layer_id] = k_scale
@@ -596,6 +611,44 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
                     f"rows={m}, page_size={self.page_size}."
                 )
 
+        # SGLANG_OPT_NEMOTRON_SHORTCUT_NVFP4_PAGE_LAYOUT=1: one [pages, 2, 64, 144] uint8 tensor per layer (page = K data 8192 | K scales 1024 |
+        # V data 8192 | V scales 1024), the layout FlashInfer's Cake / core_attention_nvfp4 kernels (and vLLM's merged NVFP4 KV page)
+        # read. k_buffer / v_buffer / native scales become strided views of it: K / V data [pages, 1, 64, 128], scales
+        # [pages, 1, 64, 16]; page stride 18432. Writers and readers address them by page stride (not flat slot * row bytes).
+        page_layout = os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_NVFP4_PAGE_LAYOUT", "0") == "1"
+        if page_layout and not (needs_native_scales and not needs_linear_scales):
+            raise ValueError("SGLANG_OPT_NEMOTRON_SHORTCUT_NVFP4_PAGE_LAYOUT needs native block scales and no linear scale buffer / dequant workspace")
+        if page_layout:
+            if n != 1 or k != 256 or self.page_size != 64 or self.SCALE_BLOCK_SIZE != 16:
+                raise ValueError("SGLANG_OPT_NEMOTRON_SHORTCUT_NVFP4_PAGE_LAYOUT needs 1 KV head, head_dim 256, page 64, block-16 scales")
+            pages = m // self.page_size
+            page_buf = [torch.zeros((pages, 2, 64, 144), dtype=store_dtype, device=device) for _ in range(layer_num)]
+
+            def _view(t, off, last):
+                return t.as_strided((pages, 1, 64, last), (18432, 8192, last, 1), off)
+
+            k_buffer = [_view(t, 0, 128) for t in page_buf]
+            v_buffer = [_view(t, 9216, 128) for t in page_buf]
+            native_k_scale_buffer = [_view(t, 8192, 16) for t in page_buf]
+            native_v_scale_buffer = [_view(t, 17408, 16) for t in page_buf]
+            dq_k_buffer = (
+                torch.zeros((m, n, k), dtype=dq_dtype, device=device) if dq_dtype is not None else None
+            )
+            dq_v_buffer = (
+                torch.zeros((m, n, k), dtype=dq_dtype, device=device) if dq_dtype is not None else None
+            )
+            return {
+                "k_buffer": k_buffer,
+                "v_buffer": v_buffer,
+                "k_scale_buffer": None,
+                "v_scale_buffer": None,
+                "native_k_scale_buffer": native_k_scale_buffer,
+                "native_v_scale_buffer": native_v_scale_buffer,
+                "page_buffer": page_buf,
+                "dq_k_buffer": dq_k_buffer,
+                "dq_v_buffer": dq_v_buffer,
+                "store_dtype": store_dtype,
+            }
         k_buffer = [
             torch.zeros((m, n, k // 2), dtype=store_dtype, device=device)
             for _ in range(layer_num)

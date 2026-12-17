@@ -354,6 +354,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
 
+        _ns_draft_charged = 0  # bytes/token charged for the draft by the EAGLE block below (SGLANG_OPT_NEMOTRON_SHORTCUT_DCP_DRAFT correction)
+
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
         if (
@@ -439,6 +441,49 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         draft_cell_size * draft_num_layers / int(num_layers)
                     )
                     self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
+                    _ns_draft_charged = draft_kv_size * draft_loc_space_scale * dcp_size
+
+        # SGLANG_OPT_NEMOTRON_SHORTCUT_DCP: the target's K/V is sharded over the attention-TP ranks (pages % world), so the token budget
+        # sees 1/world of its bytes. The draft share above was priced from the replicated cell and stays whole.
+        if not kvc.is_draft_worker and num_layers > 0:
+            from sglang.srt.mem_cache.sdsa_kv_pool import kv_shard_world
+
+            if kv_shard_world() > 1:
+                mc = kvc.model_config
+                kv_bytes = (
+                    mc.get_num_kv_heads(get_parallel().attn_tp_size, 1)
+                    * (mc.head_dim + mc.v_head_dim)
+                    * num_layers
+                    * torch._utils._element_size(kvc.kv_cache_dtype)
+                )
+                if is_float4_e2m1fn_x2(kvc.kv_cache_dtype):
+                    # NVFP4 pool: packed E2M1 (head_dim / 2 B) + one E4M3 block scale per 16 values, K and V.
+                    kv_bytes = (
+                        mc.get_num_kv_heads(get_parallel().attn_tp_size, 1)
+                        * (mc.head_dim // 2 + mc.head_dim // 16 + mc.v_head_dim // 2 + mc.v_head_dim // 16)
+                        * num_layers
+                    )
+                self._cell_size -= kv_bytes - kv_bytes // kv_shard_world()
+
+        # SGLANG_OPT_NEMOTRON_SHORTCUT_DCP_DRAFT: the draft K/V is sharded too, and the cell it was charged above (target-layer cell x draft layers /
+        # target layers, index keys included) is not what the pool holds: ONE draft layer of K+V (no index keys), 1/world per rank.
+        if (
+            _ns_draft_charged
+            and not kvc.is_draft_worker
+            and num_layers > 0
+        ):
+            from sglang.srt.mem_cache.ns_draft_dcp import draft_dcp_enabled
+            from sglang.srt.mem_cache.sdsa_kv_pool import kv_shard_world
+
+            if draft_dcp_enabled() and kv_shard_world() > 1:
+                mc = kvc.model_config
+                real = (
+                    mc.get_num_kv_heads(get_parallel().attn_tp_size, 1)
+                    * (mc.head_dim + mc.v_head_dim)
+                    * torch._utils._element_size(_eagle_draft_kv_cache_dtype(kvc))
+                    // kv_shard_world()
+                )
+                self._cell_size += real - _ns_draft_charged
 
         # DFLASH/DSPARK: the draft's per-token KV cost can differ from the target's
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
@@ -701,7 +746,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
+        cell_size += self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
         return cell_size
+
+    @staticmethod
+    def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+        index_head_dim = sdsa_index_head_dim(hf_config)
+        if index_head_dim is None or num_layers == 0:
+            return 0
+        return SdsaTokenToKVPool.sdsa_bytes_per_token(
+            index_head_dim=index_head_dim, num_layers=num_layers
+        )
 
     @staticmethod
     def _compute_qsa_cell_size(

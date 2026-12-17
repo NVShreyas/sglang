@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FP4_SF_VEC_SIZE = 16
+_MXFP8_SF_VEC_SIZE = 32
 _cutedsl_logged_scalarize: set = set()
 
 
@@ -224,11 +227,16 @@ def resolve_cutedsl_standard_scales(
     return w1_alpha, fc2_input_scale, w2_alpha, used_input_scale
 
 
-def _cutedsl_wrapper_activation_type(activation: str, activation_type_cls: Any) -> Any:
+def _cutedsl_wrapper_activation_type(
+    activation: str, activation_type_cls: Any, clamp_limit: Optional[float] = None
+) -> Any:
     # FlashInfer selects SiTU as the gated Swiglu path plus situ_beta.
     if activation in ("silu", "situ"):
         return activation_type_cls.Swiglu
     if activation == "relu2":
+        # relu(L * tanh(x / L))^2 when the layer carries a clamp limit.
+        if clamp_limit is not None:
+            return activation_type_cls.ClampedRelu2
         return activation_type_cls.Relu2
     raise ValueError(
         f"CuteDSL MoE wrapper supports 'silu'/'situ' (gated) or 'relu2' "
@@ -297,8 +305,14 @@ def refresh_cutedsl_standard_scales_for_weight_update(
             current.copy_(new)
 
 
-def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
+def ensure_cutedsl_wrapper(
+    layer: torch.nn.Module, quant_mode: Optional[str] = None
+) -> None:
     """Lazily create CuteDslMoEWrapper and resolve scales on first forward.
+
+    ``quant_mode`` defaults to the NVFP4 modes; ``"mxfp8"`` serves MXFP8
+    experts (E4M3 weights with UE8M0 block-32 scales and MXFP8 activations),
+    whose block scales carry the whole dequantization, so no alphas apply.
 
     The wrapper is created lazily (not in __init__ / create_weights) because
     it depends on final weight shapes and EP configuration.  The wrapper's
@@ -320,7 +334,10 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             "Install with: pip install flashinfer"
         ) from e
 
-    quant_mode = "w4a16" if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get() else "w4a4"
+    if quant_mode is None:
+        quant_mode = (
+            "w4a16" if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get() else "w4a4"
+        )
 
     assert layer.intermediate_size_per_partition > 0, (
         f"CuteDSL MoE: intermediate_size_per_partition must be > 0, "
@@ -349,14 +366,25 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
     # be inplace-updated during later CUDA graph capture (which runs outside
     # inference_mode), so we must opt out here.
     situ_kwargs = {}
+    relu2_clamp = (
+        layer.moe_runner_config.gemm1_clamp_limit
+        if layer.moe_runner_config.activation == "relu2"
+        else None
+    )
+    if relu2_clamp is not None:
+        # Kept on the layer: captured CUDA graphs read it by address.
+        layer._cutedsl_clamped_relu2_limit = torch.tensor(
+            [relu2_clamp], dtype=torch.float32, device=layer.w13_weight.device
+        )
+        situ_kwargs = dict(clamped_relu2_limit=layer._cutedsl_clamped_relu2_limit)
     if layer.moe_runner_config.activation == "situ":
         # SiTU's beta / linear beta, applied in the GEMM1 epilogue.
         situ_kwargs = dict(
             situ_beta=layer.moe_runner_config.gemm1_alpha,
             situ_linear_beta=layer.moe_runner_config.gemm1_clamp_limit,
         )
-    with torch.inference_mode(False):
-        layer._cutedsl_wrapper = CuteDslMoEWrapper(
+    def _ns_build_wrapper(swap_ab):
+        return CuteDslMoEWrapper(
             num_experts=layer.num_experts,
             top_k=top_k,
             hidden_size=layer.hidden_size,
@@ -369,19 +397,41 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             device=str(layer.w13_weight.device),
             use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
             activation_type=_cutedsl_wrapper_activation_type(
-                layer.moe_runner_config.activation, ActivationType
+                layer.moe_runner_config.activation, ActivationType, relu2_clamp
             ),
             quant_mode=quant_mode,
-            swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
+            swap_ab=swap_ab,
             **situ_kwargs,
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
 
-        w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
-            resolve_cutedsl_standard_scales(layer)
+    with torch.inference_mode(False):
+        layer._cutedsl_wrapper = _ns_build_wrapper(
+            use_cutedsl_moe_swap_ab(layer.w13_weight.device)
         )
-        if layer.quant_config.use_per_token_activation and quant_mode == "w4a4":
-            used_input_scale = _make_per_token_global_scale(used_input_scale)
+        if _NEMOTRON_SHORTCUT_MOE_NOSWAP_EXT and quant_mode == "w4a4" and layer._cutedsl_wrapper.swap_ab:
+            # shortcut-moenoswap: second wrapper, swap_ab=False, same weights (non-gated: no re-layout); extend M >= _NEMOTRON_SHORTCUT_MOE_NOSWAP_MIN_M only.
+            # No persistent M-sized buffers (the wrapper only holds a stream + 2 events); per-call buffers come from the graph pool at capture.
+            layer._cutedsl_wrapper._ns_noswap = _ns_build_wrapper(False)
+
+        if quant_mode == "mxfp8":
+            ones = torch.ones(
+                layer.num_local_experts,
+                dtype=torch.float32,
+                device=layer.w13_weight.device,
+            )
+            w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
+                ones,
+                None,
+                ones,
+                None,
+            )
+        else:
+            w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (
+                resolve_cutedsl_standard_scales(layer)
+            )
+            if layer.quant_config.use_per_token_activation and quant_mode == "w4a4":
+                used_input_scale = _make_per_token_global_scale(used_input_scale)
     layer._cutedsl_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     layer._cutedsl_input_scale = used_input_scale
 
@@ -444,6 +494,130 @@ class CuteDslFp4MoeQuantInfo(MoeQuantInfo):
     down_gemm_overlap_args: Optional[DownGemmOverlapArgs] = None
 
 
+# --- shortcut-moenoswap (flag-gated, default off) ---------------------------------------------------------------------------
+# SGLANG_OPT_NEMOTRON_SHORTCUT_MOE_NOSWAP_EXT=1: extend-sized batches (M >= SGLANG_OPT_NEMOTRON_SHORTCUT_MOE_NOSWAP_MIN_M, default 6144) run a second CuteDslMoEWrapper with swap_ab=False
+# (gather+act GEMM1, finalize-fused GEMM2; same weights, scales, per-token quant) at the tactic below; decode, verify and small extends keep swap_ab.
+# SGLANG_OPT_NEMOTRON_SHORTCUT_MOE_NOSWAP_TACTIC=<json> overrides the tactic; "none" = flashinfer default/tuner choice.
+_NEMOTRON_SHORTCUT_MOE_NOSWAP_EXT = os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_MOE_NOSWAP_EXT", "0") == "1"
+_NEMOTRON_SHORTCUT_MOE_NOSWAP_MIN_M = int(os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_MOE_NOSWAP_MIN_M", "6144"))
+
+
+def _ns_noswap_tactic():
+    raw = os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_MOE_NOSWAP_TACTIC")
+    if raw == "none":
+        return None
+    if not raw:  # best non-swap tactic from a tactic sweep (real routing and uniform routing at M=16384)
+        raw = "[128, [[128, 256], [1, 1], false], [[128, 128], [1, 2], false]]"
+
+    def fix(t):
+        return tuple(fix(i) for i in t) if isinstance(t, list) else t
+
+    return fix(json.loads(raw))
+
+
+_NEMOTRON_SHORTCUT_MOE_NOSWAP_TACTIC = _ns_noswap_tactic()
+if _NEMOTRON_SHORTCUT_MOE_NOSWAP_EXT:
+    logger.info(
+        "shortcut-moenoswap mode: NOSWAP_EXT=1 (extend M >= %d runs non-swap cute-dsl, tactic %s; decode/small keep swap_ab)",
+        _NEMOTRON_SHORTCUT_MOE_NOSWAP_MIN_M,
+        _NEMOTRON_SHORTCUT_MOE_NOSWAP_TACTIC,
+    )
+else:
+    logger.info("shortcut-moenoswap mode: NOSWAP_EXT=0 (all M swap_ab)")
+
+
+def _ns_ext_moe_tactic():
+    """SGLANG_OPT_NEMOTRON_SHORTCUT_EXT_MOE_TACTIC=<json swap-AB tactic>: explicit tactic for extend-sized batches (the startup autotune only
+    covers M <= 256, larger M runs the untuned default). Applies to the per-token-activation runner the server uses."""
+    raw = os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_EXT_MOE_TACTIC")
+    if not raw:
+        return None
+
+    def fix(t):
+        return tuple(fix(i) for i in t) if isinstance(t, list) else t
+
+    if raw == "1":  # preset: 2-CTA 256x128 tiles, k-steps (8, 4), CLC (microbench: never worse than the default, up to -7% at M=3072 with skewed routing)
+        raw = '[128, [[256, 128], [2, 1], false], [[256, 128], [2, 1], false], [8, 4], true]'
+    return fix(json.loads(raw))
+
+
+_NEMOTRON_SHORTCUT_EXT_MOE_TACTIC = _ns_ext_moe_tactic()
+_NEMOTRON_SHORTCUT_EXT_MOE_MIN_M = int(os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_EXT_MOE_MIN_M", "1024"))
+
+
+# --- shortcut-dmoe (flag-gated, default off) ---------------------------------------------------------------------------
+# SGLANG_OPT_NEMOTRON_SHORTCUT_DMOE_CAPTURE=<path.pkl>: eager-mode only, TP rank 0 only. Records the top-k expert ids of every MoE call with M <= 256 rows
+# (decode verify steps and small extends) as steps [n_layers, M, 10] int16; dumps every 200 steps (atomic rename). Layer = order of first
+# appearance of the w13 weight pointer. Capture-time calls (CUDA graph) are skipped.
+# SGLANG_OPT_NEMOTRON_SHORTCUT_DMOE_TACTICS=<1 (preset table, M 2..256) or json or /path/to.json {"M": tactic, ...}>: explicit swap-AB tactic per exact row count M (decode buckets); nearest key at or above M
+# wins for M <= SGLANG_OPT_NEMOTRON_SHORTCUT_DMOE_MAX_M (default 256); other M keep the autotuned / ext choice.
+_NEMOTRON_SHORTCUT_DMOE_CAP = os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_DMOE_CAPTURE")
+_NEMOTRON_SHORTCUT_DMOE_CAP_STATE = {"layers": {}, "step": [], "steps": [], "last": -1, "rank0": None}
+
+
+def _ns_dmoe_capture(topk_ids, w13):
+    st = _NEMOTRON_SHORTCUT_DMOE_CAP_STATE
+    if st["rank0"] is None:
+        try:
+            import torch.distributed as _d
+
+            st["rank0"] = (_d.get_rank() == 0) if _d.is_initialized() else (torch.cuda.current_device() == 0)
+        except Exception:
+            st["rank0"] = True
+    if not st["rank0"] or topk_ids.shape[0] > 256 or torch.cuda.is_current_stream_capturing():
+        return
+    if "tuner_dumped" not in st and len(st["steps"]) >= 20:
+        st["tuner_dumped"] = True
+        try:
+            from flashinfer.autotuner import AutoTuner
+
+            open(_NEMOTRON_SHORTCUT_DMOE_CAP + ".tuner.txt", "w").write("\n".join(f"{k} -> {v}" for k, v in AutoTuner.get().profiling_cache.items() if "CuteDsl" in str(k)))
+        except Exception as e:
+            open(_NEMOTRON_SHORTCUT_DMOE_CAP + ".tuner.txt", "w").write(repr(e))
+    lid = st["layers"].setdefault(w13.data_ptr(), len(st["layers"]))
+    if lid <= st["last"] and st["step"]:
+        st["steps"].append(st["step"])
+        st["step"] = []
+        if len(st["steps"]) % 50 == 0 and len(st["steps"]) <= 4000:
+            import pickle
+
+            tmp = _NEMOTRON_SHORTCUT_DMOE_CAP + ".%d.tmp" % os.getpid()
+            pickle.dump({"n_layers": len(st["layers"]), "steps": st["steps"]}, open(tmp, "wb"))
+            os.replace(tmp, _NEMOTRON_SHORTCUT_DMOE_CAP)
+    st["last"] = lid
+    st["step"].append((lid, topk_ids.detach().to("cpu", torch.int16).numpy()))
+
+
+def _ns_dmoe_tactics():
+    raw = os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_DMOE_TACTICS")
+    if not raw:
+        return None
+
+    def fix(t):
+        return tuple(fix(i) for i in t) if isinstance(t, list) else t
+
+    if raw == "1":  # preset: tile-32 swap-AB tactic (best at real code routing, M=54..160) for every decode verify row count up to 256, covering the padded graph rows (M=128/160/192/224/256)
+        t32 = [32, [[256, 32], [2, 1], False], [[128, 32], [1, 1], False], [4, 8], False]
+        t2 = [32, [[256, 32], [2, 1], False], [[128, 32], [1, 1], False], [None, None], True]
+        t16 = [32, [[256, 32], [2, 1], False], [[128, 32], [1, 1], False], [4, 8], False]
+        return sorted((int(k), fix(v)) for k, v in {"2": t2, "16": t16, "54": t32, "114": t32, "128": t32, "160": t32, "192": t32, "224": t32, "256": t32}.items())
+    if raw.startswith("/"):  # path to a json file {"M": tactic, ...}
+        raw = open(raw).read()
+    return sorted((int(k), fix(v)) for k, v in json.loads(raw).items())
+
+
+_NEMOTRON_SHORTCUT_DMOE_TACTICS = _ns_dmoe_tactics()
+_NEMOTRON_SHORTCUT_DMOE_MAX_M = int(os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_DMOE_MAX_M", "256"))
+
+
+def _ns_tactic_for(m):
+    if _NEMOTRON_SHORTCUT_DMOE_TACTICS and m <= _NEMOTRON_SHORTCUT_DMOE_MAX_M:
+        for k, t in _NEMOTRON_SHORTCUT_DMOE_TACTICS:
+            if k >= m:
+                return t
+    return _NEMOTRON_SHORTCUT_EXT_MOE_TACTIC if m >= _NEMOTRON_SHORTCUT_EXT_MOE_MIN_M else None
+
+
 @register_fused_func("none", "flashinfer_cutedsl")
 def fused_experts_none_to_flashinfer_cutedsl_fp4(
     dispatch_output: StandardDispatchOutput,
@@ -467,6 +641,8 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
     topk_weights = topk_output.topk_weights
     if topk_ids.dtype != torch.int32:
         topk_ids = topk_ids.to(torch.int32)
+    if _NEMOTRON_SHORTCUT_DMOE_CAP:
+        _ns_dmoe_capture(topk_ids, quant_info.w13_weight)
 
     if quant_info.use_per_token_activation:
         from flashinfer import SfLayout, nvfp4_quantize
@@ -482,6 +658,15 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         x_fp4 = hidden_states
         x_sf = None
         per_token_scale = None
+    elif quant_info.quant_mode == "mxfp8":
+        from flashinfer import mxfp8_quantize
+
+        seq_len, hidden_size = hidden_states.shape
+        x_fp4, x_sf = mxfp8_quantize(hidden_states, is_sf_swizzled_layout=False)
+        x_sf = x_sf.view(torch.uint8).reshape(
+            seq_len, hidden_size // _MXFP8_SF_VEC_SIZE
+        )
+        per_token_scale = None
     else:
         x_fp4, x_sf = fp4_quantize(
             hidden_states,
@@ -491,14 +676,21 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         )
         per_token_scale = None
 
-    if quant_info.quant_mode != "w4a16":
+    if quant_info.quant_mode in ("w4a4", "w4a8"):
         seq_len, hidden_size = hidden_states.shape
         x_fp4 = x_fp4.reshape(seq_len, hidden_size // 2)
         x_sf = x_sf.view(torch.float8_e4m3fn).reshape(
             seq_len, hidden_size // _FP4_SF_VEC_SIZE
         )
 
-    output = quant_info.wrapper.run(
+    wrapper = quant_info.wrapper
+    tactic = _ns_tactic_for(x_fp4.shape[0])
+    if _NEMOTRON_SHORTCUT_MOE_NOSWAP_EXT and x_fp4.shape[0] >= _NEMOTRON_SHORTCUT_MOE_NOSWAP_MIN_M:
+        ns = getattr(wrapper, "_ns_noswap", None)
+        if ns is not None and quant_info.use_per_token_activation:
+            wrapper, tactic = ns, _NEMOTRON_SHORTCUT_MOE_NOSWAP_TACTIC
+    output = wrapper.run(
+        tactic=tactic,
         x=x_fp4,
         x_sf=x_sf,
         token_selected_experts=topk_ids,
@@ -595,6 +787,7 @@ def fused_experts_flashinfer_to_flashinfer_cutedsl_fp4(
         )
 
     output = quant_info.wrapper.run(
+        tactic=_ns_tactic_for(x_fp4.shape[0]),
         x=x_fp4,
         x_sf=x_sf,
         token_selected_experts=topk_ids,

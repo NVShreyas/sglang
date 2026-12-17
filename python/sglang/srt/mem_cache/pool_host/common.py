@@ -131,6 +131,10 @@ def _get_allocator_class_from_storage(
         return UMBPHostTensorAllocator
     if allocator_type == "shm":
         return ShmHostTensorAllocator
+    if allocator_type == "ns_share":
+        from sglang.srt.mem_cache.ns_host_share import NSShareHostTensorAllocator
+
+        return NSShareHostTensorAllocator
     if allocator_type == "tensorcast":
         from sglang.srt.mem_cache.storage.tensorcast_store.host_allocator import (
             tensorcast_host_allocator_class_from_runtime,

@@ -213,6 +213,12 @@ def get_prefill_num_tokens_to_capture(capture_tokens: Sequence[int]) -> list[int
     return sorted({get_cuda_graph_max_batch_size(n) for n in capture_tokens})
 
 
+def _ns_sp_label(kind: str) -> str:
+    from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+    return _ns_sp.LABEL[kind]
+
+
 def _chunked_prefix_variant(num_chunks: int) -> str:
     return f"chunked_prefix:{num_chunks}"
 
@@ -1273,8 +1279,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and self._select_prefix_capture_chunks(max_prefix_len) is None
         )
 
+    def _ns_spv(self) -> bool:
+        # Nemotron Shortcut extend variants (models/nemotron_shortcut_sp.py): the target model only, default off.
+        return getattr(self.model_runner.model, "ns_sp_variants", False)
+
     def _shape_key(self, num_tokens: int, forward_batch: ForwardBatch) -> ShapeKey:
         variant = None
+        if self._ns_spv():
+            from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+            variant = _ns_sp.replay_variant(num_tokens)
         if self._capture_chunked_prefix:
             prefix_lens = forward_batch.extend_prefix_lens_cpu
             local_max_prefix_len = (
@@ -1946,6 +1960,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # Warm up + autotune kernels once before capture (run-once across the
         # decode + prefill runners; see BaseRunner.warmup).
         self.warmup()
+        if self._ns_spv():
+            from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+            _ns_sp.init_for_capture()  # collective: symmetric buffers + control group, before any capture
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
         try:
@@ -2005,6 +2023,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     num_tokens,
                     prefix_num_chunks=captured_n,
                 )
+        if self._ns_spv():
+            from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+            for kind in _ns_sp.capture_variants(num_tokens):
+                self.capture_one_shape(num_tokens, ns_variant=kind)
         if dp_flags.prefill_graph_shape_has_rank_barrier:
             self._rank_barrier_shapes = self._rank_barrier_shapes | {num_tokens}
 
@@ -2074,7 +2097,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if prepare is not None:
             prepare(forward_batch)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self, size: int, *, prefix_num_chunks: int = 0, ns_variant: Optional[str] = None
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
@@ -2104,7 +2129,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
-                else None
+                else (None if ns_variant is None else _ns_sp_label(ns_variant))
             ),
         )
         if prefix_num_chunks:
@@ -2164,6 +2189,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 post_warmup_hook()
         else:
             post_warmup_hook = getattr(attn_backend, "on_after_cuda_graph_warmup", None)
+        if ns_variant is not None:
+            from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+            run_once_plain = run_once
+
+            def run_once():
+                with _ns_sp.capture_scope(ns_variant, num_tokens):
+                    return run_once_plain()
+
         self.backend.capture_one(
             shape_key,
             run_once,
@@ -2717,14 +2751,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self._every_rank_reaches_rank_barrier(forward_batch)
             ),
         ):
+            if self._ns_spv():
+                from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+                _ns_sp.begin_pass()  # rank-consistent control state, once per replayed pass
             static_forward_batch, shared_read_ends = self.load_batch(
                 forward_batch, **kwargs
             )
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
+            if self._ns_spv():
+                from sglang.srt.models import nemotron_shortcut_sp as _ns_sp
+
+                _ns_sp.note_replay(shape_key.variant_label)
             # The only variants this runner records are chunked-prefix ones.
-            if shape_key.variant_label is not None:
+            if shape_key.variant_label is not None and shape_key.variant_label.startswith("chunked_prefix"):
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather
             # above, which also reads the shared tables.

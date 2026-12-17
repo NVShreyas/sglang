@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+
 import logging
 from typing import Any, Iterable, Optional
 
@@ -362,9 +364,10 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "disaggregation because its physical block-scale layout is not "
                 "implemented by the KV transfer path."
             )
+        # SGLANG_OPT_NEMOTRON_SHORTCUT_DCP=1 (SDSA): the NVFP4 host pool (pool_host/ns_nvfp4_host.py) moves whole pages with their block scales.
         if uses_sm100_trtllm_nvfp4 and (
             cfg.enable_hierarchical_cache or cfg.enable_lmcache
-        ):
+        ) and not ((os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_DCP", "0") == "1" or cfg.attn_dp_size > 1) and not cfg.enable_lmcache):
             raise ValueError(
                 "SM100 native NVFP4 with trtllm_mha does not yet support "
                 "hierarchical KV cache or LMCache because their host pools do "

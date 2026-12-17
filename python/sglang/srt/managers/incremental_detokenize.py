@@ -119,6 +119,9 @@ def _clamp_decode_ids(ids: List[int], vocab_size: Optional[int]) -> List[int]:
     return [t if (0 <= t and (hi is None or t < hi)) else 0 for t in ids]
 
 
+_EMPTY_TEXT_ADVANCE_WINDOW = 16
+
+
 class DetokenizeState(msgspec.Struct):
     """Store the status of incremental decoding."""
 
@@ -220,8 +223,14 @@ class DetokenizeState(msgspec.Struct):
             # in a prior "�" recovery step; we skip it from this step's
             # emission so we don't double-send.
             pending = self.sent_offset - self.decoded_text_len
-            if new_text and not new_text.endswith("�"):
+            if (new_text and not new_text.endswith("�")) or (
+                not new_text
+                and len(self.decode_ids) - self.surr_offset > _EMPTY_TEXT_ADVANCE_WINDOW
+            ):
                 # Clean text: commit to decoded_text and advance offsets.
+                # Also advance on a long run of empty text (skipped special
+                # tokens, e.g. ignore_eos after the answer); otherwise the
+                # window never moves and every step re-decodes the whole run.
                 self.append_decoded_text(new_text)
                 self.surr_offset = self.read_offset
                 self.read_offset = len(self.decode_ids)

@@ -48,6 +48,8 @@ def _store_nvfp4_kv_kernel(
     packed_dim: tl.constexpr,
     scale_dim: tl.constexpr,
     page_size: tl.constexpr,
+    data_page_stride,
+    scale_page_stride,
     BLOCK_PACKED: tl.constexpr,
     BLOCK_SCALE: tl.constexpr,
     STORE_LINEAR: tl.constexpr,
@@ -60,7 +62,8 @@ def _store_nvfp4_kv_kernel(
     packed_offsets = tl.arange(0, BLOCK_PACKED)
     packed_mask = packed_offsets < packed_dim
     src_packed_base = (token_idx * num_heads + head_idx) * packed_dim
-    dst_packed_base = (slot * num_heads + head_idx) * packed_dim
+    # data rows are addressed by page stride (flat pool: page * 64 * heads * packed_dim; page layout: 18432)
+    dst_packed_base = (slot // page_size) * data_page_stride + ((slot % page_size) * num_heads + head_idx) * packed_dim
     k_packed = tl.load(k_src + src_packed_base + packed_offsets, mask=packed_mask)
     v_packed = tl.load(v_src + src_packed_base + packed_offsets, mask=packed_mask)
     tl.store(k_dst + dst_packed_base + packed_offsets, k_packed, mask=packed_mask)
@@ -88,7 +91,7 @@ def _store_nvfp4_kv_kernel(
     if STORE_NATIVE:
         page = slot // page_size
         token_offset = slot % page_size
-        native_page_head_base = (page * num_heads + head_idx) * page_size * scale_dim
+        native_page_head_base = page * scale_page_stride + head_idx * page_size * scale_dim
 
         k_native_offset = (
             native_page_head_base + token_offset * scale_dim + scale_offsets
@@ -177,6 +180,8 @@ def store_nvfp4_kv_cache(
         packed_dim=packed_dim,
         scale_dim=scale_dim,
         page_size=page_size,
+        data_page_stride=(k_dst.stride(0) if k_dst.dim() == 4 else page_size * num_heads * packed_dim),
+        scale_page_stride=(k_scale_native_dst.stride(0) if store_native else 0),
         BLOCK_PACKED=triton.next_power_of_2(packed_dim),
         BLOCK_SCALE=triton.next_power_of_2(scale_dim),
         STORE_LINEAR=store_linear,
@@ -254,6 +259,8 @@ def move_nvfp4_native_scales(
             f"{k_scale.shape} and {v_scale.shape}."
         )
     _, num_heads, page_size, scale_dim = k_scale.shape
+    if k_scale.stride(0) != num_heads * page_size * scale_dim:
+        raise NotImplementedError("slot moves are not supported on the NVFP4 page-interleaved pool layout")
     _move_nvfp4_native_scales_kernel[(tgt_loc.numel(), num_heads)](
         k_scale,
         v_scale,

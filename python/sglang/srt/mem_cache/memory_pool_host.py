@@ -283,6 +283,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.device = device
         self.pin_memory = pin_memory
         self.allocator = get_allocator_from_storage(allocator_type)
+        self.ns_share = allocator_type == "ns_share"
         self.page_size = slot_page_size
         self.size = num_host_pages * slot_page_size
         self.layout = layout
@@ -298,6 +299,10 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             mapping_lengths = [num_host_pages * self.item_bytes] * self.layer_num
         else:
             mapping_lengths = [num_host_pages * self.layer_num * self.item_bytes]
+        if self.ns_share:
+            from sglang.srt.mem_cache.ns_host_share import scale_mapping_lengths
+
+            mapping_lengths = scale_mapping_lengths(self.allocator, mapping_lengths)
         allocation_bytes, available_bytes = host_memory_preflight(
             mapping_lengths,
             allocator=self.allocator,

@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -85,6 +86,7 @@ COALESCE_REASONS = frozenset(
         "fill",
         "stall",
         "fill_wait",
+        "hold_ms",
     }
 )
 
@@ -97,6 +99,11 @@ class CoalesceParams:
     fill_ratio: float = 0.9
     stall_ticks: int = 10
     ttft_ticks: int = 200
+    # SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG knobs; 0 keeps the original behaviour.
+    # min_ranks: align gate opens once this many ranks have prefill work (0 = all).
+    # max_hold_ms: wall-clock cap on one hold (the longest local hold over the DP group).
+    min_ranks: int = 0
+    max_hold_ms: int = 0
 
     @property
     def partial_ticks(self) -> int:
@@ -124,6 +131,7 @@ def decide_coalesce(
     queue: Sequence[int],
     partial: Sequence[int],
     kv_high: Sequence[int],
+    hold_ms: Optional[Sequence[int]] = None,
 ) -> Tuple[CoalesceState, bool, str]:
     """One coalesce tick from the DP-gathered per-rank state; identical on every rank.
 
@@ -165,11 +173,13 @@ def decide_coalesce(
         return fire("no_decode")
     if any(k and f for k, f in zip(kv_high, prefillable)):
         return fire("kv_high")
+    if params.max_hold_ms > 0 and hold_ms and max(hold_ms) >= params.max_hold_ms:
+        return fire("hold_ms")
     if state.hold_ticks >= params.ttft_ticks:
         return fire("ttft")
     if any(partial) and state.hold_ticks >= params.partial_ticks:
         return fire("partial")
-    if num_prefillable < params.dp_size:
+    if num_prefillable < (params.min_ranks or params.dp_size):
         unreachable = sum(1 for f, r in zip(prefillable, running) if not f and r == 0)
         if unreachable > 0 and stall >= params.stall_ticks:
             return fire("stall_unaligned")
@@ -179,6 +189,71 @@ def decide_coalesce(
     if stall >= params.stall_ticks:
         return fire("stall")
     return hold("fill_wait")
+
+
+def gang_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG", "0") == "1" and (
+        get_parallel().attn_dp_enabled and get_parallel().num_dp_ranks > 1
+    )
+
+
+def gang_params() -> dict:
+    """Env knobs of SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG (see model/dp_gang.md)."""
+    e = os.environ.get
+    return dict(
+        min_ranks=int(e("SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG_MIN_RANKS", "0")),
+        max_hold_ms=int(e("SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG_MAX_HOLD_MS", "1000")),
+        interval=int(e("SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG_INTERVAL", "0")),
+        fill_ratio=float(e("SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG_FILL", "0.9")),
+        stall_ticks=int(e("SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG_STALL_TICKS", "10")),
+    )
+
+
+class GangStats:
+    """Counters behind the '[shortcut-gang]' log line (read lk from the server log).
+
+    A pass is one scheduler negotiation. ext_pass = passes right after a pass that ran an
+    extend on some DP rank (the flag is DP-synchronized), so ext_wall/wall is the share of
+    wall time spent in steps where a peer (or this rank) extended: lk_t proxy.
+    """
+
+    def __init__(self, period_s: float = 10.0):
+        self.period_s = period_s
+        self.last_log = self.last_t = time.perf_counter()
+        self.reset()
+
+    def reset(self):
+        self.passes = self.ext_passes = self.holds = self.releases = 0
+        self.wall = self.ext_wall = self.hold_ms_sum = 0.0
+        self.reasons = {}
+        self.ranks_sum = 0
+
+    def observe(self, now, *, armed, allow, reason, num_prefillable, hold_ms):
+        dt = now - self.last_t
+        self.last_t = now
+        self.passes += 1
+        self.wall += dt
+        if armed:
+            self.ext_passes += 1
+            self.ext_wall += dt
+        if allow and num_prefillable > 0:
+            self.releases += 1
+            self.hold_ms_sum += hold_ms
+            self.ranks_sum += num_prefillable
+            self.reasons[reason] = self.reasons.get(reason, 0) + 1
+        elif not allow and reason != "interval":
+            self.holds += 1
+        if now - self.last_log >= self.period_s and self.passes:
+            logger.info(
+                "[shortcut-gang] passes=%d wall=%.1fs ext_pass_share=%.3f ext_wall_share(lk_t)=%.3f "
+                "gang_releases=%d mean_ranks_per_release=%.2f mean_hold_ms=%.0f hold_passes=%d reasons=%s",
+                self.passes, self.wall, self.ext_passes / self.passes,
+                self.ext_wall / max(self.wall, 1e-9), self.releases,
+                self.ranks_sum / max(self.releases, 1),
+                self.hold_ms_sum / max(self.releases, 1), self.holds, self.reasons,
+            )
+            self.last_log = now
+            self.reset()
 
 
 class PrefillDelayer:
@@ -248,25 +323,34 @@ class PrefillDelayer:
         self.skip_first_delayer = True
 
         schedule = get_schedule()
-        self.coalesce = schedule.prefill_delayer_mode == "coalesce"
+        # SGLANG_OPT_NEMOTRON_SHORTCUT_DP_GANG: gang prefill = coalesce mode with ms/rank-count gates and stats.
+        self.gang = gang_enabled()
+        self.coalesce = self.gang or schedule.prefill_delayer_mode == "coalesce"
         if self.coalesce:
             assert chunk_tokens is not None and chunk_tokens > 0, (
                 "--prefill-delayer-mode coalesce needs a chunked prefill size"
             )
-            self._coalesce_params = CoalesceParams(
-                dp_size=dp_size_dim,
-                chunk=chunk_tokens,
+            kw = dict(
                 interval=decode_interval,
                 fill_ratio=schedule.prefill_delayer_fill_ratio,
                 stall_ticks=schedule.prefill_delayer_stall_ticks,
-                ttft_ticks=schedule.prefill_delayer_ttft_ticks,
             )
+            if self.gang:
+                kw.update(gang_params())
+            self._coalesce_params = CoalesceParams(
+                dp_size=dp_size_dim,
+                chunk=chunk_tokens,
+                ttft_ticks=schedule.prefill_delayer_ttft_ticks,
+                **kw,
+            )
+            self._hold_start: Optional[float] = None
+            self._stats = GangStats()
             self._kv_high_watermark = schedule.prefill_delayer_kv_high_watermark
             self._coalesce_state = CoalesceState()
             self._coalesce_armed = False
             # Per rank: prefillable, running, pending tokens, waiting queue, partial, kv_high.
             self._coalesce_buffer = torch.empty(
-                (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+                (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 7),
                 dtype=torch.int64,
                 device=self._gather_device,
             )
@@ -529,6 +613,12 @@ class PrefillDelayer:
         partial: bool,
         token_usage: float,
     ) -> _NegotiateOutput:
+        now = time.perf_counter()
+        local_hold_ms = (
+            int((now - self._hold_start) * 1000.0)
+            if self._hold_start is not None
+            else 0
+        )
         local_info = torch.tensor(
             [
                 int(local_prefillable),
@@ -537,6 +627,7 @@ class PrefillDelayer:
                 waiting_queue_len,
                 int(partial),
                 int(token_usage >= self._kv_high_watermark),
+                local_hold_ms,
             ],
             device=self._gather_device,
             dtype=torch.int64,
@@ -556,7 +647,20 @@ class PrefillDelayer:
             queue=cols[3],
             partial=cols[4],
             kv_high=cols[5],
+            hold_ms=cols[6],
         )
+        # A hold that counts (not the post-prefill interval) starts the ms clock.
+        if allow or reason == "interval":
+            if allow:
+                self._hold_start = None
+        elif self._hold_start is None:
+            self._hold_start = now
+        if self.gang:
+            self._stats.observe(
+                now, armed=self._coalesce_armed, allow=allow, reason=reason,
+                num_prefillable=sum(1 for p in cols[0] if p),
+                hold_ms=max(cols[6]) if allow else 0,
+            )
         self._coalesce_armed = False
         return _NegotiateOutput(
             next_state=None,

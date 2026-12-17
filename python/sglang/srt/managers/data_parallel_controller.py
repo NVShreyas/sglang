@@ -14,12 +14,15 @@
 """A controller that dispatches requests to multiple data parallel workers."""
 
 import faulthandler
+import hashlib
 import logging
 import multiprocessing as mp
 import signal
 import threading
 import time
 import traceback
+from array import array
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -116,6 +119,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    PREFIX_HASH = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -124,6 +128,12 @@ class LoadBalanceMethod(Enum):
             return cls[method]
         except KeyError as exc:
             raise ValueError(f"Invalid load balance method: {method}") from exc
+
+
+def prefix_hash(input_ids, k: int) -> int:
+    """Stable 64-bit hash of the first k token ids."""
+    buf = array("q", input_ids[:k]).tobytes()
+    return int.from_bytes(hashlib.blake2b(buf, digest_size=8).digest(), "little")
 
 
 class DPBudget:
@@ -203,11 +213,13 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.PREFIX_HASH: self.prefix_hash_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.PREFIX_HASH,
         )
 
         parallel = get_parallel()
@@ -1012,6 +1024,68 @@ class DataParallelController:
             sock_send(self.send_to_tokenizer, AbortReq(rid=rid, abort_message=message))
         except Exception:
             logger.exception("[DPC] could not report rid=%s back to the tokenizer", rid)
+
+    def prefix_hash_scheduler(self, req: Req):
+        """Session-affine routing: hash the first K input token ids to a DP rank
+        so successive turns of one session hit the same rank's prefix cache.
+
+        Spills to the least-loaded rank when the hashed rank has more than
+        SGLANG_DP_PREFIX_HASH_SPILL more running+waiting requests than it.
+        Uses only input token ids and queue state (never output length).
+        """
+        if self.maybe_external_dp_rank_routing(req):
+            return
+        if req.input_ids is None:
+            # input_embeds requests: no prefix to hash.
+            return self.total_tokens_scheduler(req)
+
+        budget = self.dp_budget
+        k = envs.SGLANG_DP_PREFIX_HASH_TOKENS.get()
+        h = prefix_hash(req.input_ids, k)
+        active = self._routable_workers()
+        if not active:
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+        ttl = envs.SGLANG_DP_PREFIX_STICKY_TTL_S.get()
+        target = self._sticky_target(h, active, ttl) if ttl > 0 else h % len(self.workers)
+        least = min(active, key=lambda i: (budget.total_requests[i], budget.total_tokens[i]))
+        spill = envs.SGLANG_DP_PREFIX_HASH_SPILL.get()
+        if (
+            target not in active
+            or budget.total_requests[target] - budget.total_requests[least] > spill
+        ):
+            target = least
+        if ttl > 0:
+            self._sticky_note(h, target)
+        budget.total_requests[target] += 1
+        budget.total_tokens[target] += len(req.input_ids)
+        sock_send(self.workers[target], req)
+
+    def _sticky_target(self, h: int, active: list[int], ttl: int) -> int:
+        """Session table: a known session keeps its rank; a new one takes the rank with the fewest live sessions."""
+        table = getattr(self, "_sticky", None)
+        if table is None:
+            table = self._sticky = OrderedDict()  # hash -> (rank, last seen)
+        now = time.monotonic()
+        while table:
+            key, (_, seen) = next(iter(table.items()))
+            if now - seen <= ttl:
+                break
+            del table[key]
+        hit = table.get(h)
+        if hit is not None and hit[0] in active:
+            return hit[0]
+        counts = {i: 0 for i in active}
+        for rank, _ in table.values():
+            if rank in counts:
+                counts[rank] += 1
+        return min(active, key=lambda i: (counts[i], self.dp_budget.total_requests[i]))
+
+    def _sticky_note(self, h: int, rank: int) -> None:
+        # Rehome on spill: the spilled turn leaves its context on the rank that served it.
+        self._sticky[h] = (rank, time.monotonic())
+        self._sticky.move_to_end(h)
 
     def event_loop(self):
         while True:
